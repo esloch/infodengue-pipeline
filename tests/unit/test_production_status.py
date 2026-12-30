@@ -8,6 +8,9 @@ import pytest
 from click import ClickException
 from infodengue_pipeline.db.models import (
     AnalysisJobRow,
+    AnalysisPublicationJobRow,
+    AnalysisPublicationStage,
+    AnalysisPublicationStatus,
     IngressObjectRow,
     OutboxEventRow,
     OutboxStatus,
@@ -155,6 +158,58 @@ def test_status_rejects_unbounded_or_invalid_limit(sessions) -> None:
             assert 'between 1 and 100' in str(exc)
         else:
             raise AssertionError('invalid limit was accepted')
+
+
+def test_status_reports_publication_stage_and_recovery_state(sessions) -> None:
+    """Operators can inspect publication progress without credentials."""
+    workflow_id = uuid4()
+    analysis_id = uuid4()
+    publication_id = uuid4()
+    now = datetime.now(timezone.utc)
+    with sessions.begin() as session:
+        session.add(
+            WorkflowRow(
+                workflow_id=workflow_id,
+                coverage=Coverage.BR,
+                epiweek=202645,
+                status=WorkflowStatus.SUCCEEDED,
+                queued_fingerprint='fingerprint',
+            )
+        )
+        session.add(
+            AnalysisJobRow(
+                job_id=analysis_id,
+                workflow_id=workflow_id,
+                input_fingerprint='fingerprint',
+                status=AnalysisJobStatus.SUCCEEDED,
+                image='analysis:test',
+                cores=1,
+                load=False,
+                output_dir='/tmp/analysis',
+                attempts=1,
+                created_at=now,
+            )
+        )
+        session.add(
+            AnalysisPublicationJobRow(
+                publication_id=publication_id,
+                analysis_job_id=analysis_id,
+                input_fingerprint='fingerprint',
+                epiweek=202645,
+                analysis_attempt=1,
+                status=AnalysisPublicationStatus.RECONCILIATION_REQUIRED,
+                current_stage=AnalysisPublicationStage.LOAD_SQL,
+                attempts=1,
+                last_error='external result uncertain',
+            )
+        )
+    with sessions() as session:
+        output = report(session)
+    assert f'publication_id={publication_id}' in output
+    assert f'analysis_job_id={analysis_id}' in output
+    assert 'status=reconciliation_required' in output
+    assert 'stage=load_sql' in output
+    assert 'external result uncertain' in output
 
 
 def test_status_suppresses_connection_error_details(monkeypatch) -> None:

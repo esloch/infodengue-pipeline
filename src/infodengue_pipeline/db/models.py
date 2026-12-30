@@ -53,6 +53,28 @@ class OutboxStatus(StrEnum):
     PUBLISHED = 'published'
 
 
+class AnalysisPublicationStatus(StrEnum):
+    """Durable state of a scientific artifact publication."""
+
+    QUEUED = 'queued'
+    RUNNING = 'running'
+    FAILED = 'failed'
+    RECONCILIATION_REQUIRED = 'reconciliation_required'
+    SUCCEEDED = 'succeeded'
+
+
+class AnalysisPublicationStage(StrEnum):
+    """Ordered stages of the local publication contract."""
+
+    VALIDATE = 'validate'
+    LOAD_SQL = 'load_sql'
+    ARCHIVE = 'archive'
+    GENERATE_MAPS = 'generate_maps'
+    PUBLISH_MAPS = 'publish_maps'
+    REFRESH_RUNTIME = 'refresh_runtime'
+    CONFIRM = 'confirm'
+
+
 def enum_values(enum_type: type[StrEnum]) -> list[str]:
     """Persist enum values rather than Python member names."""
     return [member.value for member in enum_type]
@@ -289,6 +311,90 @@ class AnalysisJobRow(Base):
     )
     published_dengue_sha256: Mapped[str | None] = mapped_column(String(64))
     published_chik_sha256: Mapped[str | None] = mapped_column(String(64))
+
+
+class AnalysisPublicationJobRow(Base):
+    """Independent, recoverable publication state for one analysis job."""
+
+    __tablename__ = 'analysis_publication_job'
+    __table_args__ = (
+        UniqueConstraint(
+            'analysis_job_id', name='uq_analysis_publication_analysis_job'
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'failed', "
+            "'reconciliation_required', 'succeeded')",
+            name='ck_analysis_publication_status',
+        ),
+        CheckConstraint(
+            'attempts >= 0', name='ck_analysis_publication_attempts'
+        ),
+        Index(
+            'ix_pipeline_analysis_publication_status_created',
+            'status',
+            'created_at',
+        ),
+        {'schema': 'pipeline'},
+    )
+
+    publication_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid4
+    )
+    analysis_job_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey('pipeline.analysis_job.job_id'),
+        nullable=False,
+    )
+    input_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    epiweek: Mapped[int] = mapped_column(Integer, nullable=False)
+    analysis_attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[AnalysisPublicationStatus] = mapped_column(
+        Enum(
+            AnalysisPublicationStatus,
+            values_callable=enum_values,
+            native_enum=False,
+            length=32,
+        ),
+        nullable=False,
+        default=AnalysisPublicationStatus.QUEUED,
+        server_default=AnalysisPublicationStatus.QUEUED.value,
+    )
+    current_stage: Mapped[AnalysisPublicationStage] = mapped_column(
+        Enum(
+            AnalysisPublicationStage,
+            values_callable=enum_values,
+            native_enum=False,
+            length=24,
+        ),
+        nullable=False,
+        default=AnalysisPublicationStage.VALIDATE,
+        server_default=AnalysisPublicationStage.VALIDATE.value,
+    )
+    completed_stages: Mapped[list[str]] = mapped_column(
+        JSON().with_variant(JSONB, 'postgresql'),
+        nullable=False,
+        default=list,
+        server_default='[]',
+    )
+    evidence: Mapped[dict[str, object]] = mapped_column(
+        JSON().with_variant(JSONB, 'postgresql'),
+        nullable=False,
+        default=dict,
+        server_default='{}',
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default='0'
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    last_error: Mapped[str | None] = mapped_column(String(512))
 
 
 class BulletinJobRow(Base):

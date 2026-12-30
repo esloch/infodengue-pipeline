@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from infodengue_pipeline.config import get_settings
 from infodengue_pipeline.db.models import (
     AnalysisJobRow,
+    AnalysisPublicationJobRow,
     Base,
     IngressObjectRow,
     IngressStatus,
@@ -211,6 +212,33 @@ def report(session: Session, limit: int = 20) -> str:
             )
         if not job_rows:
             lines.append('  (none)')
+
+    publication_rows = _recent(
+        session,
+        AnalysisPublicationJobRow,
+        AnalysisPublicationJobRow.created_at,
+        limit,
+    )
+    lines.append(
+        '\nAnalysis publication jobs: '
+        f'{_count(session, AnalysisPublicationJobRow)} total'
+    )
+    for publication_row in publication_rows:
+        lines.append(
+            f'  publication_id={publication_row.publication_id} '
+            f'analysis_job_id={publication_row.analysis_job_id} '
+            f'week={publication_row.epiweek} '
+            f'analysis_attempt={publication_row.analysis_attempt} '
+            f'status={publication_row.status.value} '
+            f'stage={publication_row.current_stage.value} '
+            f'completed={",".join(publication_row.completed_stages) or "-"} '
+            f'attempts={publication_row.attempts} '
+            f'last_error={publication_row.last_error or "-"} '
+            f'created_at={_timestamp(publication_row.created_at)} '
+            f'finished_at={_timestamp(publication_row.finished_at)}'
+        )
+    if not publication_rows:
+        lines.append('  (none)')
     return '\n'.join(lines)
 
 
