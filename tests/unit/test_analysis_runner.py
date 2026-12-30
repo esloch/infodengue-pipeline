@@ -313,6 +313,21 @@ def test_timeout_kills_scientific_process_group(
     assert seen == [5, (321, signal.SIGTERM), 10, (321, signal.SIGKILL), None]
 
 
+def test_scientific_process_normal_completion(tmp_path: Path) -> None:
+    """A normally completed process is reaped and leaves its log file."""
+    import sys
+
+    log_path = tmp_path / 'normal.log'
+    exit_code = run_scientific_process(
+        [sys.executable, '-c', "print('done')"],
+        {},
+        log_path,
+        5,
+    )
+    assert exit_code == 0
+    assert 'done' in log_path.read_text(encoding='utf-8')
+
+
 def test_termination_signal_cleans_up_process_group(
     tmp_path: Path,
 ) -> None:
