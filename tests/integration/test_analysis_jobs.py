@@ -475,6 +475,64 @@ def test_analysis_job_claim_run_duplicate_and_explicit_retry(
         )
 
 
+def test_interrupted_recovery_is_guarded_and_preserves_attempt_output(
+    sessions, work_factory, completed_event, tmp_path: Path
+) -> None:
+    """RUNNING recovery requires stopped execution and load reconciliation."""
+    ready_workflow(work_factory, completed_event)
+    service = AnalysisJobService(
+        sessions,
+        worker_image='analysis:test',
+        cores=1,
+        load=True,
+        output_root=tmp_path,
+        initial_analysis_week=Epiweek.parse(202639),
+    )
+    job_id = service.claim_ready(Coverage.BR, Epiweek.parse(202639))
+    assert job_id is not None
+    with sessions.begin() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        workflow = session.scalar(select(WorkflowRow))
+        assert job is not None and workflow is not None
+        job.status = AnalysisJobStatus.RUNNING
+        job.attempts = 1
+        workflow.status = WorkflowStatus.RUNNING
+        output_dir = job.output_dir
+
+    assert not service.recover_interrupted(
+        job_id, expected_attempt=1, execution_confirmed_stopped=False
+    )
+    assert not service.recover_interrupted(
+        job_id, expected_attempt=1, execution_confirmed_stopped=True
+    )
+    assert not service.recover_interrupted(
+        job_id,
+        expected_attempt=2,
+        execution_confirmed_stopped=True,
+        load_effects_reconciled=True,
+    )
+    assert service.recover_interrupted(
+        job_id,
+        expected_attempt=1,
+        execution_confirmed_stopped=True,
+        load_effects_reconciled=True,
+    )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.status is AnalysisJobStatus.FAILED
+        assert job.attempts == 1
+        assert job.output_dir == output_dir
+    assert not service.retry(job_id)
+    assert service.retry(
+        job_id, expected_attempt=1, load_effects_reconciled=True
+    )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.output_dir.endswith('/attempt-2')
+
+
 def test_old_job_completion_does_not_replace_newer_ready_fingerprint(
     sessions, work_factory, completed_event, tmp_path: Path
 ) -> None:
@@ -652,7 +710,10 @@ def test_failed_retry_refreshes_cores_and_preserves_job_and_attempt(
         output_root=tmp_path,
         initial_analysis_week=Epiweek.parse(202639),
     )
-    assert retry_service.retry(job_id)
+    assert not retry_service.retry(job_id)
+    assert retry_service.retry(
+        job_id, expected_attempt=1, load_effects_reconciled=True
+    )
     assert not retry_service.retry(job_id)
     with sessions() as session:
         retried_job = session.get(AnalysisJobRow, job_id)
@@ -680,6 +741,49 @@ def test_failed_retry_refreshes_cores_and_preserves_job_and_attempt(
     assert retry_runner.requests[0].cores == 8
     assert retry_runner.requests[0].load is True
     assert retry_runner.requests[0].job_id == job_id
+
+
+def test_load_retry_rejects_reconciliation_for_an_older_attempt(
+    sessions, work_factory, completed_event, tmp_path: Path
+) -> None:
+    """Attempt-one reconciliation cannot authorize a failed attempt two."""
+    ready_workflow(work_factory, completed_event)
+    service = AnalysisJobService(
+        sessions,
+        worker_image='analysis:test',
+        cores=1,
+        load=True,
+        output_root=tmp_path,
+        initial_analysis_week=Epiweek.parse(202639),
+    )
+    job_id = service.claim_ready(Coverage.BR, Epiweek.parse(202639))
+    assert job_id is not None
+    with sessions.begin() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        workflow = session.scalar(select(WorkflowRow))
+        assert job is not None and workflow is not None
+        job.status = AnalysisJobStatus.FAILED
+        job.attempts = 2
+        workflow.status = WorkflowStatus.FAILED
+
+    assert not service.retry(
+        job_id, expected_attempt=1, load_effects_reconciled=True
+    )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.status is AnalysisJobStatus.FAILED
+        assert job.attempts == 2
+
+    assert service.retry(
+        job_id, expected_attempt=2, load_effects_reconciled=True
+    )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.status is AnalysisJobStatus.QUEUED
+        assert job.attempts == 2
+        assert job.output_dir.endswith('/attempt-3')
 
 
 def test_retry_is_noop_for_non_failed_job(
@@ -776,3 +880,38 @@ def test_production_rejects_unauthorized_queued_job(
         job = session.get(AnalysisJobRow, job_id)
         assert job is not None
         assert job.status is AnalysisJobStatus.QUEUED
+
+
+def test_retry_task_passes_observed_attempt_to_job_service(
+    monkeypatch,
+) -> None:
+    """The Celery retry adapter preserves reconciliation attempt identity."""
+    settings = Settings(_env_file=None, environment='dev')
+    job_id = uuid4()
+    received = {}
+    published = []
+
+    class FakeService:
+        def retry(self, passed_job_id, **kwargs):
+            received['job_id'] = passed_job_id
+            received.update(kwargs)
+            return True
+
+    monkeypatch.setattr(tasks, 'get_settings', lambda: settings)
+    monkeypatch.setattr(tasks, '_job_week_allowed', lambda *_args: True)
+    monkeypatch.setattr(
+        tasks, '_analysis_jobs', lambda _settings: FakeService()
+    )
+    monkeypatch.setattr(
+        tasks.celery_app,
+        'send_task',
+        lambda _name, args, **_kwargs: published.extend(args),
+    )
+
+    assert tasks.retry_analysis(str(job_id), 2, True)
+    assert received == {
+        'job_id': job_id,
+        'expected_attempt': 2,
+        'load_effects_reconciled': True,
+    }
+    assert published == [str(job_id)]

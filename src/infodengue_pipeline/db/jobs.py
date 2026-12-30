@@ -118,29 +118,47 @@ class AnalysisJobService:
             workflow.queued_fingerprint = fingerprint
             return job_id
 
-    def retry(self, job_id: UUID) -> bool:
+    def retry(
+        self,
+        job_id: UUID,
+        *,
+        expected_attempt: int | None = None,
+        load_effects_reconciled: bool = False,
+    ) -> bool:
         """Explicitly return only a FAILED job to QUEUED."""
         with self._sessions.begin() as session:
-            job = session.get(AnalysisJobRow, job_id)
-            if job is None or job.status is not AnalysisJobStatus.FAILED:
+            job_hint = session.get(AnalysisJobRow, job_id)
+            if (
+                job_hint is None
+                or job_hint.status is not AnalysisJobStatus.FAILED
+            ):
                 return False
-            workflow = session.get(WorkflowRow, job.workflow_id)
-            if workflow is None:
+            workflow_hint = session.get(WorkflowRow, job_hint.workflow_id)
+            if workflow_hint is None:
                 return False
             if self._candidate_week(
-                session, workflow.coverage
-            ) != Epiweek.parse(workflow.epiweek):
+                session, workflow_hint.coverage
+            ) != Epiweek.parse(workflow_hint.epiweek):
+                return False
+            snapshot = SqlWorkflowRepository(session).get_for_update(
+                workflow_hint.coverage,
+                Epiweek.parse(workflow_hint.epiweek),
+            )
+            workflow = session.get(WorkflowRow, job_hint.workflow_id)
+            if workflow is None:
                 return False
             job = session.scalar(
                 select(AnalysisJobRow)
                 .where(AnalysisJobRow.job_id == job_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if job is None or job.status is not AnalysisJobStatus.FAILED:
                 return False
-            snapshot = SqlWorkflowRepository(session).get_for_update(
-                workflow.coverage, Epiweek.parse(workflow.epiweek)
-            )
+            if job.load and (
+                not load_effects_reconciled or expected_attempt != job.attempts
+            ):
+                return False
             if not _job_matches_current_workflow(
                 workflow, snapshot, job.input_fingerprint
             ):
@@ -159,38 +177,97 @@ class AnalysisJobService:
             workflow.queued_fingerprint = job.input_fingerprint
             return True
 
+    def recover_interrupted(
+        self,
+        job_id: UUID,
+        *,
+        expected_attempt: int,
+        execution_confirmed_stopped: bool,
+        load_effects_reconciled: bool = False,
+    ) -> bool:
+        """Record an operator-confirmed stopped RUNNING job as FAILED."""
+        if not execution_confirmed_stopped:
+            return False
+        with self._sessions.begin() as session:
+            job_hint = session.get(AnalysisJobRow, job_id)
+            if job_hint is None:
+                return False
+            workflow_hint = session.get(WorkflowRow, job_hint.workflow_id)
+            if workflow_hint is None:
+                return False
+            snapshot = SqlWorkflowRepository(session).get_for_update(
+                workflow_hint.coverage,
+                Epiweek.parse(workflow_hint.epiweek),
+            )
+            workflow = session.get(WorkflowRow, job_hint.workflow_id)
+            job = session.scalar(
+                select(AnalysisJobRow)
+                .where(AnalysisJobRow.job_id == job_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                job is None
+                or job.status is not AnalysisJobStatus.RUNNING
+                or job.attempts != expected_attempt
+                or workflow is None
+            ):
+                return False
+            if job.load and not load_effects_reconciled:
+                return False
+            if not _job_matches_current_workflow(
+                workflow, snapshot, job.input_fingerprint
+            ):
+                return False
+            job.status = AnalysisJobStatus.FAILED
+            job.finished_at = datetime.now(timezone.utc)
+            job.exit_code = 143
+            job.last_error = 'operator confirmed interrupted execution stopped'
+            workflow.status = WorkflowStatus.FAILED
+            logger.warning(
+                'analysis_job_interruption_recovered',
+                job_id=str(job.job_id),
+                workflow_id=str(job.workflow_id),
+                input_fingerprint=job.input_fingerprint,
+                attempts=job.attempts,
+                output_dir=job.output_dir,
+            )
+            return True
+
     def execute(self, job_id: UUID, runner: AnalysisRunner) -> bool:
         """Claim a queued job, run it, and persist its terminal state."""
         with self._sessions.begin() as session:
-            job = session.get(AnalysisJobRow, job_id)
-            if job is None or job.status is not AnalysisJobStatus.QUEUED:
+            job_hint = session.get(AnalysisJobRow, job_id)
+            if (
+                job_hint is None
+                or job_hint.status is not AnalysisJobStatus.QUEUED
+            ):
                 return False
-            workflow_row = session.get(WorkflowRow, job.workflow_id)
-            if workflow_row is None:
-                job.status = AnalysisJobStatus.FAILED
-                job.last_error = 'workflow record missing'
-                job.finished_at = datetime.now(timezone.utc)
+            workflow_hint = session.get(WorkflowRow, job_hint.workflow_id)
+            if workflow_hint is None:
                 return False
-            coverage = workflow_row.coverage
-            epiweek = Epiweek.parse(workflow_row.epiweek)
+            coverage = workflow_hint.coverage
+            epiweek = Epiweek.parse(workflow_hint.epiweek)
             if self._candidate_week(session, coverage) != epiweek:
+                return False
+            snapshot = SqlWorkflowRepository(session).get_for_update(
+                coverage, epiweek
+            )
+            workflow_row = session.get(WorkflowRow, job_hint.workflow_id)
+            if workflow_row is None:
                 return False
             job = session.scalar(
                 select(AnalysisJobRow)
                 .where(AnalysisJobRow.job_id == job_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            if job is None or job.status is not AnalysisJobStatus.QUEUED:
+            if (
+                job is None
+                or job.status is not AnalysisJobStatus.QUEUED
+                or job.workflow_id != workflow_row.workflow_id
+            ):
                 return False
-            workflow_row = session.get(WorkflowRow, job.workflow_id)
-            if workflow_row is None:
-                job.status = AnalysisJobStatus.FAILED
-                job.last_error = 'workflow record missing'
-                job.finished_at = datetime.now(timezone.utc)
-                return False
-            snapshot = SqlWorkflowRepository(session).get_for_update(
-                coverage, epiweek
-            )
             if not _job_matches_current_workflow(
                 workflow_row, snapshot, job.input_fingerprint
             ):
@@ -202,6 +279,7 @@ class AnalysisJobService:
             job.status = AnalysisJobStatus.RUNNING
             job.started_at = datetime.now(timezone.utc)
             job.attempts += 1
+            attempt_number = job.attempts
             request = AnalysisJobRequest(
                 job_id=job.job_id,
                 coverage=workflow_row.coverage,
@@ -212,6 +290,7 @@ class AnalysisJobService:
                 output_dir=Path(job.output_dir),
                 image=job.image,
                 workflow_id=job.workflow_id,
+                attempt=attempt_number,
             )
             workflow_row_id = workflow_row.workflow_id
             fingerprint = job.input_fingerprint
@@ -224,6 +303,9 @@ class AnalysisJobService:
                 coverage=coverage.value,
                 epiweek=str(epiweek),
                 job_status=AnalysisJobStatus.RUNNING.value,
+                attempt=attempt_number,
+                output_dir=job.output_dir,
+                image=job.image,
             )
 
         result: AnalysisJobResult | None = None
@@ -241,12 +323,19 @@ class AnalysisJobService:
                 SqlWorkflowRepository(session).last_persisted_analysis_week(
                     coverage, self._initial_analysis_week
                 )
+            snapshot = SqlWorkflowRepository(session).get_for_update(
+                coverage, epiweek
+            )
             job = session.scalar(
                 select(AnalysisJobRow)
                 .where(AnalysisJobRow.job_id == job_id)
                 .with_for_update()
             )
-            if job is None or job.status is not AnalysisJobStatus.RUNNING:
+            if (
+                job is None
+                or job.status is not AnalysisJobStatus.RUNNING
+                or job.attempts != attempt_number
+            ):
                 return False
             job.status = (
                 AnalysisJobStatus.SUCCEEDED
@@ -262,9 +351,6 @@ class AnalysisJobService:
             job.last_error = None if succeeded else failure[:512]
             workflow = session.get(WorkflowRow, workflow_row_id)
             if workflow is not None:
-                snapshot = SqlWorkflowRepository(session).get_for_update(
-                    coverage, epiweek
-                )
                 if _job_matches_current_workflow(
                     workflow, snapshot, fingerprint
                 ):
@@ -280,5 +366,11 @@ class AnalysisJobService:
                 input_fingerprint=job.input_fingerprint,
                 job_status=job.status.value,
                 exit_code=job.exit_code,
+                attempt=job.attempts,
+                output_dir=job.output_dir,
+                coverage=coverage.value,
+                epiweek=str(epiweek),
+                image=job.image,
+                failure_reason=job.last_error,
             )
         return succeeded

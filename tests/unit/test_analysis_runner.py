@@ -1,5 +1,9 @@
 """In-container command, secret environment and artifact contract tests."""
 
+import signal
+import subprocess
+import threading
+
 from contextlib import contextmanager
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -8,10 +12,12 @@ from uuid import uuid4
 import pytest
 
 from infodengue_pipeline.analysis.runner import (
+    AnalysisInterrupted,
     AnalysisLoadLockTimeout,
     InContainerAnalysisRunner,
     _analysis_load_lock,
     _database_lock_key,
+    _stop_process_group,
     analysis_argv,
     run_scientific_process,
     validate_outputs,
@@ -279,11 +285,16 @@ def test_timeout_kills_scientific_process_group(
 
     class FakeProcess:
         pid = 321
+        done = False
+
+        def poll(self):
+            return -9 if self.done else None
 
         def wait(self, timeout=None):
             seen.append(timeout)
             if timeout is not None:
                 raise TimeoutExpired('makim', timeout)
+            self.done = True
             return -9
 
     def fake_popen(_args, **kwargs):
@@ -297,11 +308,196 @@ def test_timeout_kills_scientific_process_group(
         'infodengue_pipeline.analysis.runner.os.killpg',
         lambda pid, sig: seen.append((pid, sig)),
     )
+    clock_values = iter([0, 0, 0, 11])
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner.time.monotonic',
+        lambda: next(clock_values),
+    )
+    group_checks = iter([True])
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner._process_group_exists',
+        lambda _pid: next(group_checks),
+    )
     with pytest.raises(TimeoutExpired):
         run_scientific_process(
             analysis_argv(request()), {}, tmp_path / 'log', 5
         )
-    assert seen == [5, (321, __import__('signal').SIGKILL), None]
+    assert seen == [
+        5,
+        (321, signal.SIGTERM),
+        0.1,
+        (321, signal.SIGKILL),
+        None,
+    ]
+
+
+def test_cleanup_signals_survivor_group_after_leader_exits(
+    monkeypatch,
+) -> None:
+    """An exited launcher does not hide surviving descendants in its group."""
+    seen: list[tuple[int, int]] = []
+
+    class ExitedLeader:
+        pid = 654
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner.os.killpg',
+        lambda pid, sig: seen.append((pid, sig)),
+    )
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner._process_group_exists',
+        lambda _pid: False,
+    )
+    _stop_process_group(ExitedLeader())
+    assert seen == [(654, signal.SIGTERM)]
+
+
+def test_repeated_sigterm_cannot_leave_live_scientific_descendant(
+    tmp_path: Path,
+) -> None:
+    """Cleanup survives repeated signals and kills a TERM-ignoring child."""
+    import os
+    import sys
+    import time
+
+    ready_path = tmp_path / 'descendant-ready'
+    cleanup_path = tmp_path / 'cleanup-started'
+    log_path = tmp_path / 'scientific.log'
+    child_code = (
+        'import os, signal, sys, time; '
+        'signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+        'open(sys.argv[1], "w").write(str(os.getpid())); '
+        'time.sleep(120)'
+    )
+    leader_code = """
+import os
+import subprocess
+import sys
+import time
+
+subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])
+deadline = time.monotonic() + 5
+while not os.path.exists(sys.argv[2]) and time.monotonic() < deadline:
+    time.sleep(0.01)
+"""
+    supervisor_code = """
+import pathlib
+import subprocess
+import sys
+
+from infodengue_pipeline.analysis import runner
+
+cleanup_path, ready_path, log_path, child_code, leader_code = sys.argv[1:]
+stop = runner._stop_process_group
+
+def observed_stop(process):
+    pathlib.Path(cleanup_path).touch()
+    stop(process)
+
+runner._stop_process_group = observed_stop
+runner.run_scientific_process(
+    [sys.executable, '-c', leader_code, child_code, ready_path],
+    {},
+    pathlib.Path(log_path),
+    30,
+)
+"""
+    supervisor = subprocess.Popen(
+        [
+            sys.executable,
+            '-c',
+            supervisor_code,
+            str(cleanup_path),
+            str(ready_path),
+            str(log_path),
+            child_code,
+            leader_code,
+        ],
+        start_new_session=True,
+    )
+    descendant_pid = None
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if cleanup_path.exists() and ready_path.exists():
+                descendant_pid = int(ready_path.read_text(encoding='utf-8'))
+                break
+            time.sleep(0.01)
+        assert descendant_pid is not None, 'scientific cleanup did not start'
+
+        for _ in range(2):
+            try:
+                os.kill(supervisor.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+
+        assert supervisor.wait(timeout=15) == 0
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                with open(
+                    f'/proc/{descendant_pid}/stat', encoding='utf-8'
+                ) as process_stat:
+                    if process_stat.read().split()[2] == 'Z':
+                        break
+            except FileNotFoundError:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail(
+                'SIGTERM-ignoring scientific descendant remained alive'
+            )
+    finally:
+        if supervisor.poll() is None:
+            supervisor.kill()
+            supervisor.wait(timeout=5)
+        if descendant_pid is not None:
+            try:
+                os.kill(descendant_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_scientific_process_normal_completion(tmp_path: Path) -> None:
+    """A normally completed process is reaped and leaves its log file."""
+    import sys
+
+    log_path = tmp_path / 'normal.log'
+    exit_code = run_scientific_process(
+        [sys.executable, '-c', "print('done')"],
+        {},
+        log_path,
+        5,
+    )
+    assert exit_code == 0
+    assert 'done' in log_path.read_text(encoding='utf-8')
+
+
+def test_termination_signal_cleans_up_process_group(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM interrupts the task only after its child tree is reaped."""
+    import os
+    import sys
+
+    timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        with pytest.raises(AnalysisInterrupted):
+            run_scientific_process(
+                [sys.executable, '-c', 'import time; time.sleep(60)'],
+                os.environ.copy(),
+                tmp_path / 'interrupted.log',
+                60,
+            )
+    finally:
+        timer.cancel()
+        timer.join(timeout=2)
+    assert (tmp_path / 'interrupted.log').is_file()
 
 
 def test_analysis_runner_does_not_fall_back_to_source_database(

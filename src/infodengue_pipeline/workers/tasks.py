@@ -317,13 +317,21 @@ def run_analysis(job_id: str) -> bool:
 
 
 @celery_app.task(name='pipeline.analysis.retry')  # type: ignore[untyped-decorator]
-def retry_analysis(job_id: str) -> bool:
+def retry_analysis(
+    job_id: str,
+    expected_attempt: int | None = None,
+    load_effects_reconciled: bool = False,
+) -> bool:
     """Explicitly requeue a FAILED job; no automatic scientific retry."""
     settings = get_settings()
     configure_logging(settings.log_level)
     if not _job_week_allowed(settings, UUID(job_id)):
         return False
-    if not _analysis_jobs(settings).retry(UUID(job_id)):
+    if not _analysis_jobs(settings).retry(
+        UUID(job_id),
+        expected_attempt=expected_attempt,
+        load_effects_reconciled=load_effects_reconciled,
+    ):
         return False
     celery_app.send_task(
         'pipeline.analysis.run',

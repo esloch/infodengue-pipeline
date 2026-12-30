@@ -31,10 +31,12 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: pipeline_prod
       RABBITMQ_DEFAULT_PASS: ${PIPELINE_RABBITMQ_PASSWORD:?set production profile secret}
+      INFODENGUE_PIPELINE_ANALYSIS_ACK_TIMEOUT_MS: ${INFODENGUE_PIPELINE_ANALYSIS_ACK_TIMEOUT_MS:-25800000}
     ports:
       - "127.0.0.1:${PIPELINE_RABBITMQ_HOST_PORT:-5675}:5672"
     volumes:
       - pipeline_prod_rabbitmq:/var/lib/rabbitmq
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -161,6 +163,7 @@ services:
     environment:
       INFODENGUE_PIPELINE_ENVIRONMENT: prod
       INFODENGUE_PIPELINE_ANALYSIS_OUTPUT_ROOT: /var/lib/pipeline/analysis-output
+      INFODENGUE_PIPELINE_ANALYSIS_ACK_TIMEOUT_MS: ${INFODENGUE_PIPELINE_ANALYSIS_ACK_TIMEOUT_MS:-25800000}
     command:
       - celery
       - -A

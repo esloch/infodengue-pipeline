@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from infodengue_pipeline.models import (
@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     analysis_max_epiweek: int | None = None
     analysis_timeout_seconds: int = Field(default=21600, ge=1)
     analysis_load_lock_timeout_seconds: int = Field(default=900, ge=1)
+    analysis_ack_timeout_ms: int = Field(default=25_800_000, ge=1)
     minio_poll_seconds: int = Field(default=60, ge=1)
     bridge_poll_seconds: int = Field(default=30, ge=1)
     analysis_poll_seconds: int = Field(default=10, ge=1)
@@ -77,6 +78,21 @@ class Settings(BaseSettings):
     uf_required_diseases: Annotated[frozenset[Disease], NoDecode] = (
         DEFAULT_UF_REQUIRED_DISEASES
     )
+
+    @model_validator(mode='after')
+    def validate_analysis_ack_timeout(self) -> 'Settings':
+        """Keep broker acknowledgement deadline beyond the bounded job."""
+        minimum_ms = (
+            self.analysis_timeout_seconds
+            + self.analysis_load_lock_timeout_seconds
+            + 300
+        ) * 1000
+        if self.analysis_ack_timeout_ms < minimum_ms:
+            raise ValueError(
+                'analysis_ack_timeout_ms must exceed analysis and load-lock '
+                'timeouts by at least 300 seconds'
+            )
+        return self
 
     @field_validator(
         'br_required_diseases', 'uf_required_diseases', mode='before'

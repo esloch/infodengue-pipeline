@@ -3,8 +3,12 @@
 import click
 
 from minio import Minio
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from infodengue_pipeline.config import get_settings
+from infodengue_pipeline.db.jobs import AnalysisJobService
+from infodengue_pipeline.models import Epiweek
 from infodengue_pipeline.storage.minio import (
     configure_development_lifecycle,
 )
@@ -42,3 +46,66 @@ def bootstrap_minio() -> None:
         environment=settings.environment,
     )
     click.echo(f'Development ingress ready: {settings.minio_bucket}')
+
+
+@app.command('recover-analysis-job')
+@click.argument('job_id')
+@click.option('--attempt', type=click.IntRange(min=1), required=True)
+@click.option(
+    '--execution-confirmed-stopped',
+    is_flag=True,
+    help='Confirm the scientific process tree has been verified stopped.',
+)
+@click.option(
+    '--load-effects-reconciled',
+    is_flag=True,
+    help='Confirm possible load=true database side effects were reconciled.',
+)
+def recover_analysis_job(
+    job_id: str,
+    attempt: int,
+    execution_confirmed_stopped: bool,
+    load_effects_reconciled: bool,
+) -> None:
+    """Mark one operator-verified interrupted RUNNING job as FAILED."""
+    from uuid import UUID
+
+    settings = get_settings()
+    if not execution_confirmed_stopped:
+        raise click.ClickException(
+            'recovery requires --execution-confirmed-stopped'
+        )
+    engine = create_engine(
+        settings.database_url.get_secret_value(), pool_pre_ping=True
+    )
+    service = AnalysisJobService(
+        sessionmaker(engine),
+        worker_image=settings.analysis_image or 'unconfigured',
+        cores=settings.analysis_cores,
+        load=settings.analysis_load,
+        output_root=settings.analysis_output_root,
+        initial_analysis_week=(
+            Epiweek.parse(settings.analysis_initial_epiweek)
+            if settings.analysis_initial_epiweek is not None
+            else None
+        ),
+    )
+    try:
+        recovered = service.recover_interrupted(
+            UUID(job_id),
+            expected_attempt=attempt,
+            execution_confirmed_stopped=True,
+            load_effects_reconciled=load_effects_reconciled,
+        )
+    except ValueError:
+        raise click.ClickException('job_id must be a UUID') from None
+    finally:
+        engine.dispose()
+    if not recovered:
+        raise click.ClickException(
+            'job was not recovered; verify RUNNING status, current inputs, '
+            'and load side-effect reconciliation'
+        )
+    click.echo(
+        f'Analysis job {job_id} marked FAILED; explicit retry is separate.'
+    )

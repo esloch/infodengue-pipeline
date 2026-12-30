@@ -340,6 +340,7 @@ class AnalysisJobRequest:
     output_dir: Path | None = None
     image: str | None = None
     workflow_id: UUID | None = None
+    attempt: int = 0
 
     def __post_init__(self) -> None:
         """Reject unsupported or unsafe job arguments."""
