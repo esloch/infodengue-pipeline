@@ -16,6 +16,7 @@ from infodengue_pipeline.analysis.runner import (
     InContainerAnalysisRunner,
     _analysis_load_lock,
     _database_lock_key,
+    _stop_process_group,
     analysis_argv,
     run_scientific_process,
     validate_outputs,
@@ -306,11 +307,52 @@ def test_timeout_kills_scientific_process_group(
         'infodengue_pipeline.analysis.runner.os.killpg',
         lambda pid, sig: seen.append((pid, sig)),
     )
+    clock_values = iter([0, 0, 0, 11, 11, 11])
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner.time.monotonic',
+        lambda: next(clock_values),
+    )
+    group_checks = iter([True, False])
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner._process_group_exists',
+        lambda _pid: next(group_checks),
+    )
     with pytest.raises(TimeoutExpired):
         run_scientific_process(
             analysis_argv(request()), {}, tmp_path / 'log', 5
         )
-    assert seen == [5, (321, signal.SIGTERM), 10, (321, signal.SIGKILL), None]
+    assert seen == [
+        5,
+        (321, signal.SIGTERM),
+        0.1,
+        (321, signal.SIGKILL),
+        None,
+        (321, signal.SIGTERM),
+    ]
+
+
+def test_cleanup_signals_survivor_group_after_leader_exits(
+    monkeypatch,
+) -> None:
+    """An exited launcher does not hide surviving descendants in its group."""
+    seen: list[tuple[int, int]] = []
+
+    class ExitedLeader:
+        pid = 654
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner.os.killpg',
+        lambda pid, sig: seen.append((pid, sig)),
+    )
+    monkeypatch.setattr(
+        'infodengue_pipeline.analysis.runner._process_group_exists',
+        lambda _pid: False,
+    )
+    _stop_process_group(ExitedLeader())
+    assert seen == [(654, signal.SIGTERM)]
 
 
 def test_scientific_process_normal_completion(tmp_path: Path) -> None:

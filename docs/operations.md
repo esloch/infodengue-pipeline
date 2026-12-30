@@ -381,6 +381,7 @@ or advance a publication cursor:
 docker compose --env-file .envs/.env.prod \
   -f containers/compose-prod.yaml exec -T worker-analysis \
   python -m infodengue_pipeline recover-analysis-job <job-uuid> \
+  --attempt <observed-attempt-number> \
   --execution-confirmed-stopped --load-effects-reconciled
 ```
 
@@ -410,8 +411,10 @@ retried by periodic publication. Event consumers are idempotent and keep
 newer per-disease inputs when delayed events arrive.
 
 Analysis jobs with status `FAILED` can be explicitly retried using the
-`pipeline.analysis.retry` Celery task with the stable job UUID. The same
-logical job is reused, and the retry uses the currently configured
+`pipeline.analysis.retry` Celery task with the stable job UUID. For a job
+created with `load=true`, pass a second task argument `true` only after
+reconciling possible database side effects; otherwise the retry is rejected.
+The same logical job is reused, and the retry uses the currently configured
 `analysis_cores` value. Each retry writes to a new attempt output directory;
 earlier attempt artifacts remain available. A retry does not resume an
 interrupted `RUNNING` job or automatically recover a lost worker. Inspect the

@@ -50,6 +50,7 @@ def bootstrap_minio() -> None:
 
 @app.command('recover-analysis-job')
 @click.argument('job_id')
+@click.option('--attempt', type=click.IntRange(min=1), required=True)
 @click.option(
     '--execution-confirmed-stopped',
     is_flag=True,
@@ -62,6 +63,7 @@ def bootstrap_minio() -> None:
 )
 def recover_analysis_job(
     job_id: str,
+    attempt: int,
     execution_confirmed_stopped: bool,
     load_effects_reconciled: bool,
 ) -> None:
@@ -91,6 +93,7 @@ def recover_analysis_job(
     try:
         recovered = service.recover_interrupted(
             UUID(job_id),
+            expected_attempt=attempt,
             execution_confirmed_stopped=True,
             load_effects_reconciled=load_effects_reconciled,
         )

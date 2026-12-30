@@ -500,13 +500,20 @@ def test_interrupted_recovery_is_guarded_and_preserves_attempt_output(
         output_dir = job.output_dir
 
     assert not service.recover_interrupted(
-        job_id, execution_confirmed_stopped=False
+        job_id, expected_attempt=1, execution_confirmed_stopped=False
     )
     assert not service.recover_interrupted(
-        job_id, execution_confirmed_stopped=True
+        job_id, expected_attempt=1, execution_confirmed_stopped=True
+    )
+    assert not service.recover_interrupted(
+        job_id,
+        expected_attempt=2,
+        execution_confirmed_stopped=True,
+        load_effects_reconciled=True,
     )
     assert service.recover_interrupted(
         job_id,
+        expected_attempt=1,
         execution_confirmed_stopped=True,
         load_effects_reconciled=True,
     )
@@ -516,7 +523,8 @@ def test_interrupted_recovery_is_guarded_and_preserves_attempt_output(
         assert job.status is AnalysisJobStatus.FAILED
         assert job.attempts == 1
         assert job.output_dir == output_dir
-    assert service.retry(job_id)
+    assert not service.retry(job_id)
+    assert service.retry(job_id, load_effects_reconciled=True)
     with sessions() as session:
         job = session.get(AnalysisJobRow, job_id)
         assert job is not None
@@ -700,7 +708,8 @@ def test_failed_retry_refreshes_cores_and_preserves_job_and_attempt(
         output_root=tmp_path,
         initial_analysis_week=Epiweek.parse(202639),
     )
-    assert retry_service.retry(job_id)
+    assert not retry_service.retry(job_id)
+    assert retry_service.retry(job_id, load_effects_reconciled=True)
     assert not retry_service.retry(job_id)
     with sessions() as session:
         retried_job = session.get(AnalysisJobRow, job_id)

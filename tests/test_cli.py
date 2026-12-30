@@ -53,7 +53,9 @@ def test_recover_analysis_job_requires_stopped_confirmation(
             AssertionError('database should not be opened')
         ),
     )
-    result = CliRunner().invoke(app, ['recover-analysis-job', str(uuid4())])
+    result = CliRunner().invoke(
+        app, ['recover-analysis-job', str(uuid4()), '--attempt', '1']
+    )
     assert result.exit_code != 0
     assert 'execution-confirmed-stopped' in result.output
 
@@ -85,6 +87,7 @@ def test_recover_analysis_job_marks_only_reviewed_job_failed(
         [
             'recover-analysis-job',
             str(job_id),
+            '--attempt', '1',
             '--execution-confirmed-stopped',
             '--load-effects-reconciled',
         ],
@@ -92,6 +95,7 @@ def test_recover_analysis_job_marks_only_reviewed_job_failed(
     assert result.exit_code == 0
     assert received == {
         'job_id': job_id,
+        'expected_attempt': 1,
         'execution_confirmed_stopped': True,
         'load_effects_reconciled': True,
     }
@@ -121,6 +125,7 @@ def test_recover_analysis_job_reports_rejected_recovery(
         [
             'recover-analysis-job',
             str(uuid4()),
+            '--attempt', '1',
             '--execution-confirmed-stopped',
         ],
     )
@@ -150,6 +155,7 @@ def test_recover_analysis_job_rejects_malformed_uuid(monkeypatch) -> None:
         [
             'recover-analysis-job',
             'not-a-uuid',
+            '--attempt', '1',
             '--execution-confirmed-stopped',
         ],
     )

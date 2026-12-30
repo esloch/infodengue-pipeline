@@ -35,21 +35,40 @@ class AnalysisInterrupted(RuntimeError):
     """Raised when a worker receives a recoverable termination signal."""
 
 
+def _process_group_exists(process_group_id: int) -> bool:
+    try:
+        os.killpg(process_group_id, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _stop_process_group(process: subprocess.Popen[bytes]) -> None:
     """Stop and reap a child process tree within a bounded grace period."""
-    if process.poll() is not None:
-        return
+    process_group_id = process.pid
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process_group_id, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _process_group_exists(process_group_id):
+            break
+        if process.poll() is None:
+            try:
+                process.wait(timeout=min(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(0.05)
+    else:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(process_group_id, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+    if process.poll() is None:
         process.wait()
 
 
