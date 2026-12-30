@@ -162,6 +162,7 @@ def confirm(
     history_engine: Engine,
     *,
     publication_id: UUID | None = None,
+    expected_attempt: int | None = None,
 ) -> bool:
     """Record external publication once, preserving original job identity.
 
@@ -176,6 +177,15 @@ def confirm(
         workflow_hint = session.get(WorkflowRow, job_hint.workflow_id)
     if workflow_hint is None or workflow_hint.epiweek != int(week):
         raise ValueError('job does not match requested epiweek')
+    validated_identity = (
+        job_hint.job_id,
+        job_hint.attempts,
+        job_hint.workflow_id,
+        job_hint.input_fingerprint,
+        workflow_hint.queued_fingerprint,
+        workflow_hint.epiweek,
+        job_hint.output_dir,
+    )
     hashes = artifact_hashes(
         Path(job_hint.output_dir), settings.analysis_output_root, week
     )
@@ -220,6 +230,7 @@ def confirm(
             select(AnalysisJobRow)
             .where(AnalysisJobRow.job_id == job_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if job is None:
             raise ValueError('analysis job does not exist')
@@ -227,7 +238,12 @@ def confirm(
             raise ValueError(
                 'analysis output directory changed during confirm'
             )
-        workflow = session.get(WorkflowRow, job.workflow_id)
+        workflow = session.scalar(
+            select(WorkflowRow)
+            .where(WorkflowRow.workflow_id == job.workflow_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if workflow is None or workflow.epiweek != int(week):
             raise ValueError('job does not match requested epiweek')
         if job.status is not AnalysisJobStatus.SUCCEEDED or job.load:
@@ -241,6 +257,17 @@ def confirm(
             or workflow.queued_fingerprint != job.input_fingerprint
         ):
             raise ValueError('job input fingerprint is no longer current')
+        current_identity = (
+            job.job_id,
+            job.attempts,
+            job.workflow_id,
+            job.input_fingerprint,
+            workflow.queued_fingerprint,
+            workflow.epiweek,
+            job.output_dir,
+        )
+        if current_identity != validated_identity:
+            raise ValueError('analysis identity changed during confirm')
         already_published = job.published_at is not None
         if already_published:
             if (
@@ -250,10 +277,6 @@ def confirm(
                 raise ValueError(
                     'publication hashes changed since confirmation'
                 )
-        else:
-            job.published_at = datetime.now(timezone.utc)
-            job.published_dengue_sha256 = hashes['dengue']
-            job.published_chik_sha256 = hashes['chikungunya']
         if publication_id is not None:
             publication_job = session.scalar(
                 select(AnalysisPublicationJobRow)
@@ -261,6 +284,7 @@ def confirm(
                     AnalysisPublicationJobRow.publication_id == publication_id
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             load_evidence = (
                 publication_job.evidence.get('load_sql')
@@ -296,6 +320,8 @@ def confirm(
                 or publication_job.input_fingerprint != job.input_fingerprint
                 or publication_job.epiweek != int(week)
                 or publication_job.attempts < 1
+                or expected_attempt is None
+                or publication_job.attempts != expected_attempt
                 or publication_job.analysis_attempt != job.attempts
                 or publication_job.status
                 is not AnalysisPublicationStatus.RUNNING
@@ -321,6 +347,17 @@ def confirm(
                 raise ValueError(
                     'automatic publication has no matching completed evidence'
                 )
+            if publication_job is None:
+                raise ValueError(
+                    'automatic publication has no matching completed evidence'
+                )
+            if (
+                source_artifact_hashes(
+                    Path(job.output_dir), settings.analysis_output_root, week
+                )
+                != source_hashes
+            ):
+                raise ValueError('source artifacts changed during confirm')
             publication_job.completed_stages = [
                 *publication_job.completed_stages,
                 AnalysisPublicationStage.CONFIRM.value,
@@ -337,6 +374,10 @@ def confirm(
             }
             publication_job.status = AnalysisPublicationStatus.SUCCEEDED
             publication_job.finished_at = datetime.now(timezone.utc)
+        if not already_published:
+            job.published_at = datetime.now(timezone.utc)
+            job.published_dengue_sha256 = hashes['dengue']
+            job.published_chik_sha256 = hashes['chikungunya']
         if already_published:
             return False
         session.flush()
@@ -350,6 +391,8 @@ def confirm_automatic(
     job_id: UUID,
     week: Epiweek,
     history_engine: Engine,
+    *,
+    expected_attempt: int,
 ) -> bool:
     """Finalize only a fully staged publication with recorded runtime proof."""
     return confirm(
@@ -359,6 +402,7 @@ def confirm_automatic(
         week,
         history_engine,
         publication_id=publication_id,
+        expected_attempt=expected_attempt,
     )
 
 

@@ -196,8 +196,48 @@ def test_automatic_finalization_atomically_records_both_publication_rows(
     monkeypatch.setattr(
         publication, 'validate_persisted_week', lambda *_: None
     )
+    with pytest.raises(ValueError, match='matching completed evidence'):
+        publication.confirm_automatic(
+            sessions,
+            settings,
+            publication_id,
+            job_id,
+            week,
+            object(),
+            expected_attempt=2,
+        )
+    with sessions() as session:
+        unchanged_job = session.get(AnalysisJobRow, job_id)
+        unchanged_publication = session.get(
+            AnalysisPublicationJobRow, publication_id
+        )
+        assert unchanged_job is not None
+        assert unchanged_publication is not None
+        assert unchanged_job.published_at is None
+        assert (
+            unchanged_publication.status is AnalysisPublicationStatus.RUNNING
+        )
+    dengue_sql = root / 'sql' / 'output_dengue.sql'
+    dengue_sql.write_bytes(b'changed after validation')
+    with pytest.raises(ValueError, match='matching completed evidence'):
+        publication.confirm_automatic(
+            sessions,
+            settings,
+            publication_id,
+            job_id,
+            week,
+            object(),
+            expected_attempt=1,
+        )
+    dengue_sql.write_bytes(b'dengue')
     assert publication.confirm_automatic(
-        sessions, settings, publication_id, job_id, week, object()
+        sessions,
+        settings,
+        publication_id,
+        job_id,
+        week,
+        object(),
+        expected_attempt=1,
     )
     with sessions() as session:
         row = session.get(AnalysisPublicationJobRow, publication_id)
@@ -304,6 +344,39 @@ def test_publication_requires_correct_week(
         publication.confirm(
             sessions, settings, job_id, Epiweek.parse(202644), object()
         )
+
+
+def test_confirm_rejects_output_directory_changed_after_validation(
+    sessions, work_factory, completed_event, tmp_path, monkeypatch
+):
+    """The locked identity must still name the hashed output directory."""
+    settings, job_id, _root = build_job(
+        sessions, work_factory, completed_event, tmp_path
+    )
+    original_hash = publication.artifact_hashes
+
+    def hash_then_change_identity(output_dir, output_root, week):
+        hashes = original_hash(output_dir, output_root, week)
+        with sessions.begin() as session:
+            job = session.get(AnalysisJobRow, job_id)
+            assert job is not None
+            job.output_dir = str(tmp_path / 'replacement-output')
+        return hashes
+
+    monkeypatch.setattr(
+        publication, 'artifact_hashes', hash_then_change_identity
+    )
+    monkeypatch.setattr(
+        publication, 'validate_persisted_week', lambda *_: None
+    )
+    with pytest.raises(ValueError, match='identity changed'):
+        publication.confirm(
+            sessions, settings, job_id, Epiweek.parse(202645), object()
+        )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.published_at is None
 
 
 def test_confirm_requires_current_input_fingerprint(

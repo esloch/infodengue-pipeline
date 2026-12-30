@@ -103,20 +103,20 @@ week, the configured analysis image identity, a mounted authorized output
 root, and all 27 current-week state RData files, national RData, and both SQL
 files. A missing or changed input does not create a publication claim.
 
-The operational coordinator is not ready to enable. This checkout does not
-contain the pinned `AlertaDengueAnalise` source or the `AlertaDengue` runtime
-checkout, and no host-side publication runtime paths, publication-only
-scientific database role, map destination, or explicit runtime target are
-configured here. Do not turn on a scheduler, grant write access to the
-analysis worker, or treat a database claim as a completed publication. The
-required upstream revision is
-`78114fbd497e3b447c942590361a860ea5fa241f`; its expected commands are
-`makim pipeline.load-alertas --week YYYYWW`, `makim pipeline.maps-br --week
-YYYYWW`, `makim pipeline.maps-state --week YYYYWW --states ALL`, and
-`makim deployment.refresh-runtime --env <target> --week YYYYWW`. These stages
-must be wired and acceptance-tested against disposable staging resources
-before any operational enablement. The manual confirmation command remains
-the available production contract in the meantime.
+The operational coordinator is not implemented, so this state machine cannot
+publish automatically. The pinned analysis checkout
+`78114fbd497e3b447c942590361a860ea5fa241f` and runtime checkout were inspected
+read-only. Their verified command interfaces are `makim pipeline.load-alertas
+--week YYYYWW`, `makim pipeline.maps-br --week YYYYWW --diseases dengue,chikungunya
+--window-weeks 4 --output-dir <directory>`, `makim pipeline.maps-state --week
+YYYYWW --states ALL --diseases dengue,chikungunya --window-weeks 4
+--output-dir <directory>`, and `makim deployment.refresh-runtime --env
+<target> --week YYYYWW`. No existing archive convention was found. This
+checkout also has no configured host archive/map destination, publication-only
+scientific database role, or explicitly authorized runtime target. Keep
+publication disabled and do not grant write or Docker access to the analysis
+worker. The manual confirmation command remains the available production
+contract.
 
 The intended order is artifact validation, atomic two-disease SQL loading,
 RData archive, national and state map generation, safe map asset replacement,
@@ -132,10 +132,9 @@ Inspect stage state with `uv run makim prod.status`. It shows publication ID,
 analysis job ID, week, analysis attempt, status, current and completed stages,
 publication attempt count, and sanitized failure text. The database service
 exposes guarded retry state transitions, but no host coordinator or operator
-retry command is deployed until the upstream command and runtime boundary is
-implemented. Rollback of SQL rows, archives, published static assets, or a
-runtime refresh is not automatic; reconcile the exact attempt and restore
-only through the owning service's accepted procedure.
+retry command is deployed. Rollback of SQL rows, archives, published static
+assets, or a runtime refresh is not automatic; reconcile the exact attempt
+and restore only through the owning service's accepted procedure.
 
 Staging acceptance must use a disposable pipeline PostgreSQL database and
 scientific database with the historical alert schema, the separate

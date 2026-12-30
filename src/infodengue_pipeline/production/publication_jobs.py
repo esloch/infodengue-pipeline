@@ -193,6 +193,7 @@ class AnalysisPublicationJobs:
                     AnalysisPublicationJobRow.publication_id == publication_id
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if (
                 row is None
