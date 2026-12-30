@@ -475,6 +475,54 @@ def test_analysis_job_claim_run_duplicate_and_explicit_retry(
         )
 
 
+def test_interrupted_recovery_is_guarded_and_preserves_attempt_output(
+    sessions, work_factory, completed_event, tmp_path: Path
+) -> None:
+    """RUNNING recovery requires stopped execution and load reconciliation."""
+    ready_workflow(work_factory, completed_event)
+    service = AnalysisJobService(
+        sessions,
+        worker_image='analysis:test',
+        cores=1,
+        load=True,
+        output_root=tmp_path,
+        initial_analysis_week=Epiweek.parse(202639),
+    )
+    job_id = service.claim_ready(Coverage.BR, Epiweek.parse(202639))
+    assert job_id is not None
+    with sessions.begin() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        workflow = session.scalar(select(WorkflowRow))
+        assert job is not None and workflow is not None
+        job.status = AnalysisJobStatus.RUNNING
+        job.attempts = 1
+        workflow.status = WorkflowStatus.RUNNING
+        output_dir = job.output_dir
+
+    assert not service.recover_interrupted(
+        job_id, execution_confirmed_stopped=False
+    )
+    assert not service.recover_interrupted(
+        job_id, execution_confirmed_stopped=True
+    )
+    assert service.recover_interrupted(
+        job_id,
+        execution_confirmed_stopped=True,
+        load_effects_reconciled=True,
+    )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.status is AnalysisJobStatus.FAILED
+        assert job.attempts == 1
+        assert job.output_dir == output_dir
+    assert service.retry(job_id)
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.output_dir.endswith('/attempt-2')
+
+
 def test_old_job_completion_does_not_replace_newer_ready_fingerprint(
     sessions, work_factory, completed_event, tmp_path: Path
 ) -> None:

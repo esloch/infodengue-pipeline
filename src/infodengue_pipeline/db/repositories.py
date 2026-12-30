@@ -131,6 +131,7 @@ class SqlWorkflowRepository:
                 WorkflowRow.epiweek == int(epiweek),
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return self._snapshot(row, coverage, epiweek)
 

@@ -135,6 +135,7 @@ class AnalysisJobService:
                 select(AnalysisJobRow)
                 .where(AnalysisJobRow.job_id == job_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if job is None or job.status is not AnalysisJobStatus.FAILED:
                 return False
@@ -159,6 +160,57 @@ class AnalysisJobService:
             workflow.queued_fingerprint = job.input_fingerprint
             return True
 
+    def recover_interrupted(
+        self,
+        job_id: UUID,
+        *,
+        execution_confirmed_stopped: bool,
+        load_effects_reconciled: bool = False,
+    ) -> bool:
+        """Record an operator-confirmed stopped RUNNING job as FAILED."""
+        if not execution_confirmed_stopped:
+            return False
+        with self._sessions.begin() as session:
+            job = session.scalar(
+                select(AnalysisJobRow)
+                .where(AnalysisJobRow.job_id == job_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if job is None or job.status is not AnalysisJobStatus.RUNNING:
+                return False
+            if job.load and not load_effects_reconciled:
+                return False
+            workflow = session.scalar(
+                select(WorkflowRow)
+                .where(WorkflowRow.workflow_id == job.workflow_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if workflow is None:
+                return False
+            snapshot = SqlWorkflowRepository(session).get_for_update(
+                workflow.coverage, Epiweek.parse(workflow.epiweek)
+            )
+            if not _job_matches_current_workflow(
+                workflow, snapshot, job.input_fingerprint
+            ):
+                return False
+            job.status = AnalysisJobStatus.FAILED
+            job.finished_at = datetime.now(timezone.utc)
+            job.exit_code = 143
+            job.last_error = 'operator confirmed interrupted execution stopped'
+            workflow.status = WorkflowStatus.FAILED
+            logger.warning(
+                'analysis_job_interruption_recovered',
+                job_id=str(job.job_id),
+                workflow_id=str(job.workflow_id),
+                input_fingerprint=job.input_fingerprint,
+                attempts=job.attempts,
+                output_dir=job.output_dir,
+            )
+            return True
+
     def execute(self, job_id: UUID, runner: AnalysisRunner) -> bool:
         """Claim a queued job, run it, and persist its terminal state."""
         with self._sessions.begin() as session:
@@ -179,6 +231,7 @@ class AnalysisJobService:
                 select(AnalysisJobRow)
                 .where(AnalysisJobRow.job_id == job_id)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if job is None or job.status is not AnalysisJobStatus.QUEUED:
                 return False
@@ -202,6 +255,7 @@ class AnalysisJobService:
             job.status = AnalysisJobStatus.RUNNING
             job.started_at = datetime.now(timezone.utc)
             job.attempts += 1
+            attempt_number = job.attempts
             request = AnalysisJobRequest(
                 job_id=job.job_id,
                 coverage=workflow_row.coverage,
@@ -212,6 +266,7 @@ class AnalysisJobService:
                 output_dir=Path(job.output_dir),
                 image=job.image,
                 workflow_id=job.workflow_id,
+                attempt=attempt_number,
             )
             workflow_row_id = workflow_row.workflow_id
             fingerprint = job.input_fingerprint
@@ -224,6 +279,9 @@ class AnalysisJobService:
                 coverage=coverage.value,
                 epiweek=str(epiweek),
                 job_status=AnalysisJobStatus.RUNNING.value,
+                attempt=attempt_number,
+                output_dir=job.output_dir,
+                image=job.image,
             )
 
         result: AnalysisJobResult | None = None
@@ -246,7 +304,11 @@ class AnalysisJobService:
                 .where(AnalysisJobRow.job_id == job_id)
                 .with_for_update()
             )
-            if job is None or job.status is not AnalysisJobStatus.RUNNING:
+            if (
+                job is None
+                or job.status is not AnalysisJobStatus.RUNNING
+                or job.attempts != attempt_number
+            ):
                 return False
             job.status = (
                 AnalysisJobStatus.SUCCEEDED
@@ -280,5 +342,11 @@ class AnalysisJobService:
                 input_fingerprint=job.input_fingerprint,
                 job_status=job.status.value,
                 exit_code=job.exit_code,
+                attempt=job.attempts,
+                output_dir=job.output_dir,
+                coverage=coverage.value,
+                epiweek=str(epiweek),
+                image=job.image,
+                failure_reason=job.last_error,
             )
         return succeeded
