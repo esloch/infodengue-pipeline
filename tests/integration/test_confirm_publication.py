@@ -7,7 +7,12 @@ import pytest
 
 from infodengue_pipeline.config import Settings
 from infodengue_pipeline.db.jobs import AnalysisJobService
-from infodengue_pipeline.db.models import AnalysisJobRow
+from infodengue_pipeline.db.models import (
+    AnalysisJobRow,
+    AnalysisPublicationJobRow,
+    AnalysisPublicationStage,
+    AnalysisPublicationStatus,
+)
 from infodengue_pipeline.db.repositories import SqlWorkflowRepository
 from infodengue_pipeline.models import (
     AnalysisJobResult,
@@ -16,8 +21,29 @@ from infodengue_pipeline.models import (
     Epiweek,
 )
 from infodengue_pipeline.production import confirm_publication as publication
+from infodengue_pipeline.production.publication_jobs import (
+    AnalysisPublicationJobs,
+)
 from infodengue_pipeline.services import CoordinateEpiweek
 from sqlalchemy import create_engine, text
+
+
+def build_source_artifacts(root, week=202645):
+    """Write a lightweight current-week source artifact set."""
+    states = root / 'alertas' / str(week)
+    states.mkdir(parents=True)
+    for coverage in Coverage:
+        if coverage is not Coverage.BR:
+            (states / f'ale-{coverage.value}-{week}.RData').write_bytes(
+                coverage.value.encode()
+            )
+    national = root / 'alertas' / 'BR'
+    national.mkdir(parents=True)
+    (national / f'ale-BR-{week}.RData').write_bytes(b'national')
+    sql = root / 'sql'
+    sql.mkdir()
+    (sql / 'output_dengue.sql').write_bytes(b'dengue sql')
+    (sql / 'output_chik.sql').write_bytes(b'chik sql')
 
 
 class SuccessfulRunner:
@@ -52,9 +78,10 @@ def build_job(sessions, work_factory, completed_event, tmp_path):
         assert job is not None
         job.output_dir = str(root)
 
-    for index in range(27):
-        state = f'{index:02d}'
-        path = root / 'alertas' / '202645' / f'ale-{state}-202645.RData'
+    for state in Coverage:
+        if state is Coverage.BR:
+            continue
+        path = root / 'alertas' / '202645' / f'ale-{state.value}-202645.RData'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'state')
     br = root / 'alertas' / 'BR' / 'ale-BR-202645.RData'
@@ -117,6 +144,169 @@ def test_confirm_advances_cursor_once(
         )
 
 
+def test_automatic_finalization_atomically_records_both_publication_rows(
+    sessions, work_factory, completed_event, tmp_path, monkeypatch
+):
+    """Recorded runtime proof and SQL evidence finalize one job atomically."""
+    settings, job_id, root = build_job(
+        sessions, work_factory, completed_event, tmp_path
+    )
+    week = Epiweek.parse(202645)
+    manager = AnalysisPublicationJobs(
+        sessions,
+        initial_week=week,
+        max_week=week,
+        enabled=True,
+        expected_image='analysis:test',
+        runtime_available=True,
+        output_root=tmp_path,
+    )
+    publication_id = manager.claim_next()
+    assert publication_id is not None
+    sql_hashes = publication.artifact_hashes(root, tmp_path, week)
+    with sessions() as session:
+        publication_row = session.get(
+            AnalysisPublicationJobRow, publication_id
+        )
+        assert publication_row is not None
+        source_hashes = publication_row.evidence['preflight_source_sha256']
+    for stage in (
+        AnalysisPublicationStage.VALIDATE,
+        AnalysisPublicationStage.LOAD_SQL,
+        AnalysisPublicationStage.ARCHIVE,
+        AnalysisPublicationStage.GENERATE_MAPS,
+        AnalysisPublicationStage.PUBLISH_MAPS,
+        AnalysisPublicationStage.REFRESH_RUNTIME,
+    ):
+        evidence = (
+            source_hashes
+            if stage is AnalysisPublicationStage.VALIDATE
+            else {'ok': True}
+        )
+        if stage is AnalysisPublicationStage.LOAD_SQL:
+            evidence = sql_hashes
+        if stage is AnalysisPublicationStage.REFRESH_RUNTIME:
+            evidence = {'exit_code': 0, 'target': 'staging', 'week': 202645}
+        assert manager.complete_stage(
+            publication_id,
+            expected_attempt=1,
+            stage=stage,
+            evidence=evidence,
+        )
+    monkeypatch.setattr(
+        publication, 'validate_persisted_week', lambda *_: None
+    )
+    with pytest.raises(ValueError, match='matching completed evidence'):
+        publication.confirm_automatic(
+            sessions,
+            settings,
+            publication_id,
+            job_id,
+            week,
+            object(),
+            expected_attempt=2,
+        )
+    with sessions() as session:
+        unchanged_job = session.get(AnalysisJobRow, job_id)
+        unchanged_publication = session.get(
+            AnalysisPublicationJobRow, publication_id
+        )
+        assert unchanged_job is not None
+        assert unchanged_publication is not None
+        assert unchanged_job.published_at is None
+        assert (
+            unchanged_publication.status is AnalysisPublicationStatus.RUNNING
+        )
+    dengue_sql = root / 'sql' / 'output_dengue.sql'
+    dengue_sql.write_bytes(b'changed after validation')
+    with pytest.raises(ValueError, match='matching completed evidence'):
+        publication.confirm_automatic(
+            sessions,
+            settings,
+            publication_id,
+            job_id,
+            week,
+            object(),
+            expected_attempt=1,
+        )
+    dengue_sql.write_bytes(b'dengue')
+    assert publication.confirm_automatic(
+        sessions,
+        settings,
+        publication_id,
+        job_id,
+        week,
+        object(),
+        expected_attempt=1,
+    )
+    with sessions() as session:
+        row = session.get(AnalysisPublicationJobRow, publication_id)
+        job = session.get(AnalysisJobRow, job_id)
+        assert row is not None
+        assert job is not None
+        assert row.status is AnalysisPublicationStatus.SUCCEEDED
+        assert row.completed_stages[-1] == 'confirm'
+        assert job.published_at is not None
+        assert row.evidence['confirm']['published_dengue_sha256']
+
+
+def test_source_artifact_validation_hashes_only_exact_current_week_files(
+    tmp_path,
+):
+    """Stage A validates all expected state, BR and SQL files."""
+    root = tmp_path / 'job'
+    root.mkdir()
+    build_source_artifacts(root)
+    hashes = publication.source_artifact_hashes(
+        root, tmp_path, Epiweek.parse(202645)
+    )
+    assert len(hashes) == 30
+    assert hashes['national'] == publication.sha256_file(
+        root / 'alertas' / 'BR' / 'ale-BR-202645.RData'
+    )
+    assert hashes['dengue'] == publication.sha256_file(
+        root / 'sql' / 'output_dengue.sql'
+    )
+
+
+def test_source_artifacts_reject_missing_states_and_stale_week(tmp_path):
+    """A partial set or a file from another week cannot satisfy validation."""
+    root = tmp_path / 'job'
+    root.mkdir()
+    build_source_artifacts(root)
+    (root / 'alertas' / '202645' / 'ale-AC-202645.RData').unlink()
+    with pytest.raises(ValueError, match='exactly 27'):
+        publication.source_artifact_hashes(
+            root, tmp_path, Epiweek.parse(202645)
+        )
+    with pytest.raises(ValueError, match='exactly 27'):
+        publication.source_artifact_hashes(
+            root, tmp_path, Epiweek.parse(202646)
+        )
+
+
+def test_source_artifacts_reject_symlink_and_outside_root(tmp_path):
+    """Symlinks and output directories outside the configured root fail."""
+    root = tmp_path / 'job'
+    root.mkdir()
+    build_source_artifacts(root)
+    artifact = root / 'sql' / 'output_dengue.sql'
+    target = tmp_path / 'outside.sql'
+    target.write_bytes(b'dengue sql')
+    artifact.unlink()
+    artifact.symlink_to(target)
+    with pytest.raises(ValueError, match='symlink'):
+        publication.source_artifact_hashes(
+            root, tmp_path, Epiweek.parse(202645)
+        )
+    authorized = tmp_path / 'authorized'
+    authorized.mkdir()
+    with pytest.raises(ValueError, match='outside configured'):
+        publication.source_artifact_hashes(
+            root, authorized, Epiweek.parse(202645)
+        )
+
+
 def test_missing_map_rejects_confirmation(
     sessions, work_factory, completed_event, tmp_path, monkeypatch
 ):
@@ -154,6 +344,60 @@ def test_publication_requires_correct_week(
         publication.confirm(
             sessions, settings, job_id, Epiweek.parse(202644), object()
         )
+
+
+def test_confirm_rejects_output_directory_changed_after_validation(
+    sessions, work_factory, completed_event, tmp_path, monkeypatch
+):
+    """The locked identity must still name the hashed output directory."""
+    settings, job_id, _root = build_job(
+        sessions, work_factory, completed_event, tmp_path
+    )
+    original_hash = publication.artifact_hashes
+
+    def hash_then_change_identity(output_dir, output_root, week):
+        hashes = original_hash(output_dir, output_root, week)
+        with sessions.begin() as session:
+            job = session.get(AnalysisJobRow, job_id)
+            assert job is not None
+            job.output_dir = str(tmp_path / 'replacement-output')
+        return hashes
+
+    monkeypatch.setattr(
+        publication, 'artifact_hashes', hash_then_change_identity
+    )
+    monkeypatch.setattr(
+        publication, 'validate_persisted_week', lambda *_: None
+    )
+    with pytest.raises(ValueError, match='identity changed'):
+        publication.confirm(
+            sessions, settings, job_id, Epiweek.parse(202645), object()
+        )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.published_at is None
+
+
+def test_confirm_still_rejects_noncontiguous_unpublished_job(
+    sessions, work_factory, completed_event, tmp_path, monkeypatch
+):
+    """Locking the analysis row does not authorize skipping a week."""
+    settings, job_id, _root = build_job(
+        sessions, work_factory, completed_event, tmp_path
+    )
+    settings.analysis_initial_epiweek = 202644
+    monkeypatch.setattr(
+        publication, 'validate_persisted_week', lambda *_: None
+    )
+    with pytest.raises(ValueError, match='cannot skip contiguous'):
+        publication.confirm(
+            sessions, settings, job_id, Epiweek.parse(202645), object()
+        )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.published_at is None
 
 
 def test_confirm_requires_current_input_fingerprint(

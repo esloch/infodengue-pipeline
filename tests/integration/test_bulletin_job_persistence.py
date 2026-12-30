@@ -57,10 +57,10 @@ def postgres_sessions() -> Iterator[sessionmaker[Session]]:
             current = connection.scalar(
                 text('SELECT version_num FROM alembic_version')
             )
-            if current != '0005_analysis_publication':
+            if current != '0006_analysis_publication_jobs':
                 pytest.fail(
                     'disposable PostgreSQL database must be migrated to '
-                    '0005_analysis_publication'
+                    '0006_analysis_publication_jobs'
                 )
         with Session(engine) as session:
             existing_workflows = set(
