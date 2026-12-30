@@ -106,6 +106,7 @@ def test_postgres_concurrent_confirmations_are_idempotent(
                         completed_at=incoming.completed_at,
                     )
                 )
+            session.flush()
             session.add(
                 AnalysisJobRow(
                     job_id=analysis_id,
@@ -244,7 +245,10 @@ def test_postgres_concurrent_confirmations_are_idempotent(
                 session.scalar(
                     select(func.count())
                     .select_from(AnalysisJobRow)
-                    .where(AnalysisJobRow.published_at.is_not(None))
+                    .where(
+                        AnalysisJobRow.job_id == analysis_id,
+                        AnalysisJobRow.published_at.is_not(None),
+                    )
                 )
                 == 1
             )
