@@ -328,6 +328,83 @@ This result does not establish production readiness or cutover.
 
 ## Failure and recovery
 
+### Analysis delivery and interruption
+
+Celery 5.6.3 and Kombu 5.6.2 use late acknowledgements, prefetch one, and
+publisher confirmations. The analysis queue remains durable and has no
+declaration arguments. RabbitMQ 3.13.7 defaults its consumer acknowledgement
+deadline to 30 minutes, shorter than this worker's six-hour scientific
+execution limit. The repository configures the broker deadline through
+`containers/rabbitmq.conf` using
+`INFODENGUE_PIPELINE_ANALYSIS_ACK_TIMEOUT_MS` (default 25,800,000 ms, or 7h10).
+That allows the 21,600-second execution bound, 900-second load-lock bound, and
+a 3,300-second operational margin. The setting is validated in worker
+configuration and is applied globally because changing the existing queue's
+declaration arguments could make RabbitMQ reject it as inequivalent. RabbitMQ
+checks this timeout periodically, so retain the operational margin.
+
+Set the same `INFODENGUE_PIPELINE_ANALYSIS_ACK_TIMEOUT_MS` value for the
+RabbitMQ service and analysis worker in each Compose environment. Validate it
+against the configured execution and load-lock timeouts. Updating the broker
+configuration requires a planned broker restart; keep the named RabbitMQ data
+volume and do not purge or recreate queues. Roll back by restoring the prior
+config value and restarting the broker. Confirm the effective value with
+`rabbitmq-diagnostics environment` during staging rollout before production
+change approval.
+
+On a transient broker disconnection, the worker is configured not to cancel a
+running task and not to reject a message solely because a child worker was
+lost. The task keeps running when possible and late acknowledgement waits for
+broker connectivity. If RabbitMQ redelivers the message, PostgreSQL's locked
+job claim rejects it while the job is RUNNING or after it reaches a terminal
+state. Only the QUEUED-to-RUNNING claim starts scientific execution. A child
+termination or host interruption can still leave a durable RUNNING row, and
+an acknowledgement can be lost after a successful database commit; inspect
+PostgreSQL state rather than treating broker inspection as job state.
+
+The runner catches SIGTERM while waiting on the scientific process, terminates
+the complete process group, waits up to ten seconds, then kills and reaps any
+remaining group. Python exceptions use the same cleanup. SIGKILL and host
+failure cannot run Python cleanup, so verify that the process tree is stopped
+before recovery. The read-only `prod.status` report includes each job's
+fingerprint, image, attempt count, timestamps, output directory, and persisted
+failure reason. A RUNNING age, missing heartbeat, broker disconnect, or
+unavailable Celery inspection alone does not establish that execution stopped.
+
+For an unresolved RUNNING job, identify the exact process/container and verify
+the full scientific process tree has stopped. For `load=true`, reconcile
+possible scientific database side effects first. Then mark only that reviewed
+job FAILED using the guarded command below; recovery does not start execution
+or advance a publication cursor:
+
+```sh
+docker compose --env-file .envs/.env.prod \
+  -f containers/compose-prod.yaml exec -T worker-analysis \
+  python -m infodengue_pipeline recover-analysis-job <job-uuid> \
+  --execution-confirmed-stopped --load-effects-reconciled
+```
+
+Omit `--load-effects-reconciled` only for `load=false`. After reviewing the
+result and current input fingerprint, request a separate explicit retry using
+the `pipeline.analysis.retry` task below. Each retry uses a new attempt
+directory; never reuse an earlier attempt's artifacts. If process ownership,
+database effects, or current inputs are uncertain, leave the job unresolved
+and investigate.
+
+### SE51 incident evidence
+
+No SE51 broker or worker incident logs were present in this checkout, and no
+production services were accessed. The incident's immediate cause therefore
+remains unconfirmed; the repository settings alone do not distinguish an
+acknowledgement deadline from a heartbeat or TCP interruption, service
+restart, child termination, execution timeout, or finalization failure. The
+reproduced configuration finding is that RabbitMQ 3.13.7's 30-minute default
+is shorter than the configured six-hour job bound. The reproduced code-level
+finding is that an ORM object loaded before a row-lock wait could remain stale
+without `populate_existing`. Neither finding proves which event occurred in
+SE51. Compare broker logs, worker logs, persisted timestamps and job rows in a
+staging reproduction before attributing the incident.
+
 Outbox rows remain pending when RabbitMQ confirmation fails and are safely
 retried by periodic publication. Event consumers are idempotent and keep
 newer per-disease inputs when delayed events arrive.
