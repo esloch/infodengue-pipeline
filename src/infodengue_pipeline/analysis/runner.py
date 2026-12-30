@@ -178,11 +178,17 @@ def run_scientific_process(
             )
             try:
                 return process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _stop_process_group(process)
-                raise
             finally:
-                _stop_process_group(process)
+                cleanup_handler = None
+                if can_handle_signals:
+                    cleanup_handler = signal.signal(
+                        signal.SIGTERM, signal.SIG_IGN
+                    )
+                try:
+                    _stop_process_group(process)
+                finally:
+                    if can_handle_signals and cleanup_handler is not None:
+                        signal.signal(signal.SIGTERM, cleanup_handler)
     finally:
         if can_handle_signals and previous_handler is not None:
             signal.signal(signal.SIGTERM, previous_handler)

@@ -119,7 +119,11 @@ class AnalysisJobService:
             return job_id
 
     def retry(
-        self, job_id: UUID, *, load_effects_reconciled: bool = False
+        self,
+        job_id: UUID,
+        *,
+        expected_attempt: int | None = None,
+        load_effects_reconciled: bool = False,
     ) -> bool:
         """Explicitly return only a FAILED job to QUEUED."""
         with self._sessions.begin() as session:
@@ -151,7 +155,10 @@ class AnalysisJobService:
             )
             if job is None or job.status is not AnalysisJobStatus.FAILED:
                 return False
-            if job.load and not load_effects_reconciled:
+            if job.load and (
+                not load_effects_reconciled
+                or expected_attempt != job.attempts
+            ):
                 return False
             if not _job_matches_current_workflow(
                 workflow, snapshot, job.input_fingerprint

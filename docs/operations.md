@@ -103,13 +103,16 @@ whether the failed runner applied any scientific database writes before
 retrying. In particular, never retry an interrupted `load=true` execution
 until an operator has reconciled its database side effects.
 
-Only an operator may invoke the existing task, using the UUID from the row:
+Only an operator may invoke the existing task. For `load=false`, pass the
+stable UUID as the sole task argument. For `load=true`, include the observed
+attempt number and reconciliation confirmation as the second and third task
+arguments.
 
 ```sh
 docker compose --env-file .envs/.env.prod \
   -f containers/compose-prod.yaml exec -T worker-events celery -A \
   infodengue_pipeline.messaging.celery:celery_app call \
-  pipeline.analysis.retry --args='["<job-uuid>"]'
+  pipeline.analysis.retry --args='["<job-uuid>", <observed-attempt>, true]'
 ```
 
 Then inspect `prod.status` again and verify the same `job_id` is queued, its
@@ -412,10 +415,12 @@ newer per-disease inputs when delayed events arrive.
 
 Analysis jobs with status `FAILED` can be explicitly retried using the
 `pipeline.analysis.retry` Celery task with the stable job UUID. For a job
-created with `load=true`, pass a second task argument `true` only after
-reconciling possible database side effects; otherwise the retry is rejected.
-The same logical job is reused, and the retry uses the currently configured
-`analysis_cores` value. Each retry writes to a new attempt output directory;
+created with `load=true`, pass the observed attempt number and `true` as the
+second and third task arguments after reconciling possible database side
+effects. The retry is rejected if the attempt number no longer matches the
+failed job row. The same logical job is reused, and the retry uses the
+currently configured `analysis_cores` value. Each retry writes to a new
+attempt output directory;
 earlier attempt artifacts remain available. A retry does not resume an
 interrupted `RUNNING` job or automatically recover a lost worker. Inspect the
 output directory and database effects first, then make an operator decision
@@ -433,7 +438,7 @@ from a worker container with the job UUID:
 docker compose --env-file .envs/.env.example -f containers/compose.yaml \
   exec worker-analysis celery -A \
   infodengue_pipeline.messaging.celery:celery_app call \
-  pipeline.analysis.retry --args='["<job-uuid>"]'
+  pipeline.analysis.retry --args='["<job-uuid>", <observed-attempt>, true]'
 ```
 
 Replace `<job-uuid>` with the reviewed stable UUID. This command changes the
