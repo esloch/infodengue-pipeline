@@ -87,7 +87,8 @@ def test_recover_analysis_job_marks_only_reviewed_job_failed(
         [
             'recover-analysis-job',
             str(job_id),
-            '--attempt', '1',
+            '--attempt',
+            '1',
             '--execution-confirmed-stopped',
             '--load-effects-reconciled',
         ],
@@ -125,7 +126,8 @@ def test_recover_analysis_job_reports_rejected_recovery(
         [
             'recover-analysis-job',
             str(uuid4()),
-            '--attempt', '1',
+            '--attempt',
+            '1',
             '--execution-confirmed-stopped',
         ],
     )
@@ -155,7 +157,8 @@ def test_recover_analysis_job_rejects_malformed_uuid(monkeypatch) -> None:
         [
             'recover-analysis-job',
             'not-a-uuid',
-            '--attempt', '1',
+            '--attempt',
+            '1',
             '--execution-confirmed-stopped',
         ],
     )

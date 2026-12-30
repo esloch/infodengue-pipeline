@@ -156,8 +156,7 @@ class AnalysisJobService:
             if job is None or job.status is not AnalysisJobStatus.FAILED:
                 return False
             if job.load and (
-                not load_effects_reconciled
-                or expected_attempt != job.attempts
+                not load_effects_reconciled or expected_attempt != job.attempts
             ):
                 return False
             if not _job_matches_current_workflow(

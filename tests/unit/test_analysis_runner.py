@@ -372,7 +372,7 @@ def test_repeated_sigterm_cannot_leave_live_scientific_descendant(
         'open(sys.argv[1], "w").write(str(os.getpid())); '
         'time.sleep(120)'
     )
-    leader_code = '''
+    leader_code = """
 import os
 import subprocess
 import sys
@@ -382,8 +382,8 @@ subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])
 deadline = time.monotonic() + 5
 while not os.path.exists(sys.argv[2]) and time.monotonic() < deadline:
     time.sleep(0.01)
-'''
-    supervisor_code = '''
+"""
+    supervisor_code = """
 import pathlib
 import subprocess
 import sys
@@ -404,7 +404,7 @@ runner.run_scientific_process(
     pathlib.Path(log_path),
     30,
 )
-'''
+"""
     supervisor = subprocess.Popen(
         [
             sys.executable,

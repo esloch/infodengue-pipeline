@@ -310,15 +310,18 @@ def test_postgres_recovery_locks_workflow_before_job(tmp_path) -> None:
             execution_confirmed_stopped=True,
         )
         advisory_index = next(
-            index for index, sql in enumerate(statements)
+            index
+            for index, sql in enumerate(statements)
             if 'pg_advisory_xact_lock' in sql
         )
         workflow_lock_index = next(
-            index for index, sql in enumerate(statements)
+            index
+            for index, sql in enumerate(statements)
             if 'workflow' in sql and 'for update' in sql
         )
         job_lock_index = next(
-            index for index, sql in enumerate(statements)
+            index
+            for index, sql in enumerate(statements)
             if 'analysis_job' in sql and 'for update' in sql
         )
         assert advisory_index < workflow_lock_index < job_lock_index

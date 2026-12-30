@@ -191,6 +191,8 @@ def test_real_celery_duplicate_delivery_claims_one_execution(
         assert persisted is not None
         assert persisted.status.value == 'succeeded'
         assert persisted.attempts == 1
+
+
 class _BlockingRunner:
     """Hold the first scientific execution while the duplicate is delivered."""
 
