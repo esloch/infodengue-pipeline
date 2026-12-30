@@ -92,6 +92,63 @@ For future weeks, automated `load=true` operation still requires an
 authorized scientific write role, persistent map shape inputs, and tested
 production deployment settings. Do not enable it implicitly.
 
+### Automatic analysis publication pilot state
+
+Automatic publication remains disabled. The pipeline now has a durable
+`pipeline.analysis_publication_job` record per eligible analysis job, source
+artifact preflight hashes, ordered stage state, an explicit retry state, and
+read-only status output. Its claim requires a successful current national
+`load=false` job, the next contiguous week, an explicit maximum authorized
+week, the configured analysis image identity, a mounted authorized output
+root, and all 27 current-week state RData files, national RData, and both SQL
+files. A missing or changed input does not create a publication claim.
+
+The operational coordinator is not ready to enable. This checkout does not
+contain the pinned `AlertaDengueAnalise` source or the `AlertaDengue` runtime
+checkout, and no host-side publication runtime paths, publication-only
+scientific database role, map destination, or explicit runtime target are
+configured here. Do not turn on a scheduler, grant write access to the
+analysis worker, or treat a database claim as a completed publication. The
+required upstream revision is
+`78114fbd497e3b447c942590361a860ea5fa241f`; its expected commands are
+`makim pipeline.load-alertas --week YYYYWW`, `makim pipeline.maps-br --week
+YYYYWW`, `makim pipeline.maps-state --week YYYYWW --states ALL`, and
+`makim deployment.refresh-runtime --env <target> --week YYYYWW`. These stages
+must be wired and acceptance-tested against disposable staging resources
+before any operational enablement. The manual confirmation command remains
+the available production contract in the meantime.
+
+The intended order is artifact validation, atomic two-disease SQL loading,
+RData archive, national and state map generation, safe map asset replacement,
+explicit-target runtime refresh, and atomic publication confirmation. Stage
+evidence and failure state belong to the publication row; the existing
+analysis cursor remains authoritative. Failures with uncertain external
+effects become `reconciliation_required` and cannot be retried without
+explicit confirmation for the observed publication attempt. Verified stage
+evidence is preserved across safe retries. Never reset a `running` record by
+age or assume a failed SQL client means its transaction rolled back.
+
+Inspect stage state with `uv run makim prod.status`. It shows publication ID,
+analysis job ID, week, analysis attempt, status, current and completed stages,
+publication attempt count, and sanitized failure text. The database service
+exposes guarded retry state transitions, but no host coordinator or operator
+retry command is deployed until the upstream command and runtime boundary is
+implemented. Rollback of SQL rows, archives, published static assets, or a
+runtime refresh is not automatic; reconcile the exact attempt and restore
+only through the owning service's accepted procedure.
+
+Staging acceptance must use a disposable pipeline PostgreSQL database and
+scientific database with the historical alert schema, the separate
+publication role, the exact pinned analysis image, isolated archive/map
+destinations, and an explicitly named staging runtime. Exercise SQL rollback,
+archive and map replacement failures, input changes during each stage,
+runtime refresh failure, process interruption, and an explicit reconciled
+retry. Verify both disease tables with the existing national 5,570
+municipality contract and confirm the contiguous cursor advances once. Do not
+report synthetic command substitutes as scientific execution or deployment.
+Issue #38 still owns public endpoint checks and external NGINX cache
+invalidation.
+
 ### Explicit analysis retry
 
 Find a failed candidate with `uv run makim prod.status`, then inspect its
