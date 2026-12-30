@@ -1,5 +1,8 @@
 """In-container command, secret environment and artifact contract tests."""
 
+import signal
+import threading
+
 from contextlib import contextmanager
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -8,6 +11,7 @@ from uuid import uuid4
 import pytest
 
 from infodengue_pipeline.analysis.runner import (
+    AnalysisInterrupted,
     AnalysisLoadLockTimeout,
     InContainerAnalysisRunner,
     _analysis_load_lock,
@@ -279,11 +283,16 @@ def test_timeout_kills_scientific_process_group(
 
     class FakeProcess:
         pid = 321
+        done = False
+
+        def poll(self):
+            return -9 if self.done else None
 
         def wait(self, timeout=None):
             seen.append(timeout)
             if timeout is not None:
                 raise TimeoutExpired('makim', timeout)
+            self.done = True
             return -9
 
     def fake_popen(_args, **kwargs):
@@ -301,7 +310,30 @@ def test_timeout_kills_scientific_process_group(
         run_scientific_process(
             analysis_argv(request()), {}, tmp_path / 'log', 5
         )
-    assert seen == [5, (321, __import__('signal').SIGKILL), None]
+    assert seen == [5, (321, signal.SIGTERM), 10, (321, signal.SIGKILL), None]
+
+
+def test_termination_signal_cleans_up_process_group(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM interrupts the task only after its child tree is reaped."""
+    import os
+    import sys
+
+    timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    timer.start()
+    try:
+        with pytest.raises(AnalysisInterrupted):
+            run_scientific_process(
+                [sys.executable, '-c', 'import time; time.sleep(60)'],
+                os.environ.copy(),
+                tmp_path / 'interrupted.log',
+                60,
+            )
+    finally:
+        timer.cancel()
+        timer.join(timeout=2)
+    assert (tmp_path / 'interrupted.log').is_file()
 
 
 def test_analysis_runner_does_not_fall_back_to_source_database(

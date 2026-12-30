@@ -2,13 +2,15 @@
 
 import os
 import signal
+import socket
 import subprocess  # nosec B404
+import threading
 import time
 
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import structlog
 
@@ -27,6 +29,28 @@ logger = structlog.get_logger(__name__)
 
 class AnalysisLoadLockTimeout(RuntimeError):
     """Raised when another load=true job holds the database lock too long."""
+
+
+class AnalysisInterrupted(RuntimeError):
+    """Raised when a worker receives a recoverable termination signal."""
+
+
+def _stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    """Stop and reap a child process tree within a bounded grace period."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
 
 def _database_lock_key(database: str) -> int:
@@ -115,23 +139,34 @@ def run_scientific_process(
     args: list[str], env: dict[str, str], log_path: Path, timeout: int
 ) -> int:
     """Run and bound the entire Makim/R process group."""
-    with log_path.open('ab') as log:
-        process = subprocess.Popen(  # nosec B603
-            args,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-        try:
-            return process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+    previous_handler: Any = None
+
+    def interrupt(signum: int, _frame: object) -> None:
+        raise AnalysisInterrupted(f'worker received signal {signum}')
+
+    can_handle_signals = threading.current_thread() is threading.main_thread()
+    if can_handle_signals:
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, interrupt)
+    try:
+        with log_path.open('ab') as log:
+            process = subprocess.Popen(  # nosec B603
+                args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
+                return process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _stop_process_group(process)
+                raise
+            finally:
+                _stop_process_group(process)
+    finally:
+        if can_handle_signals and previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 def validate_outputs(output_dir: Path, request: AnalysisJobRequest) -> None:
@@ -222,6 +257,10 @@ class InContainerAnalysisRunner:
             coverage=request.coverage.value,
             epiweek=str(request.epiweek),
             analysis_image=request.image or settings.analysis_image,
+            attempt=request.attempt,
+            execution_owner=f'{socket.gethostname()}:{os.getpid()}',
+            persisted_status='running',
+            output_dir=str(output_dir),
         )
         started = time.monotonic()
         try:
@@ -280,6 +319,8 @@ class InContainerAnalysisRunner:
                 75,
                 'analysis database load lock timed out',
             )
+        except AnalysisInterrupted:
+            raise
         except (OSError, ValueError) as exc:
             # Exception text may include secrets; retain only the type.
             with log_path.open('ab') as log:
