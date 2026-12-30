@@ -111,6 +111,10 @@ def create_celery_app() -> Celery:
         result_backend=None,
         task_ignore_result=True,
         task_acks_late=True,
+        # PostgreSQL claims prevent duplicate scientific execution if an
+        # unacknowledged message is delivered again after broker loss.
+        task_reject_on_worker_lost=False,
+        worker_cancel_long_running_tasks_on_connection_loss=False,
         worker_prefetch_multiplier=1,
         broker_connection_retry_on_startup=True,
         broker_transport_options={'confirm_publish': True},

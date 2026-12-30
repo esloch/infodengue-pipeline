@@ -45,3 +45,23 @@ def test_session_factory_creates_and_caches_engine(
 def test_structured_logging_configuration() -> None:
     """Logging configuration accepts the configured level."""
     configure_logging('INFO')
+
+
+def test_analysis_ack_timeout_covers_execution_and_lock_timeout() -> None:
+    """Reject broker deadlines shorter than configured job bounds."""
+    from infodengue_pipeline.config import Settings
+
+    with pytest.raises(ValueError, match='analysis_ack_timeout_ms'):
+        Settings(
+            _env_file=None,
+            analysis_timeout_seconds=3600,
+            analysis_load_lock_timeout_seconds=900,
+            analysis_ack_timeout_ms=4_799_999,
+        )
+    settings = Settings(
+        _env_file=None,
+        analysis_timeout_seconds=3600,
+        analysis_load_lock_timeout_seconds=900,
+        analysis_ack_timeout_ms=4_800_000,
+    )
+    assert settings.analysis_ack_timeout_ms == 4_800_000

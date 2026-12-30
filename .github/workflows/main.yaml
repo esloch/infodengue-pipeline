@@ -23,6 +23,15 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      rabbitmq:
+        image: rabbitmq:3.13.7-management-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -39,6 +48,7 @@ jobs:
       - name: Tests and coverage
         env:
           INFODENGUE_PIPELINE_TEST_POSTGRES_URL: postgresql+psycopg://pipeline_test:pipeline_test@localhost:5432/pipeline_test
+          INFODENGUE_PIPELINE_TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672//
         run: uv run makim tests.all
       - name: Package build
         run: uv build
