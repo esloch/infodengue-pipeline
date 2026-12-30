@@ -215,11 +215,6 @@ def confirm(
         last = repository.last_persisted_analysis_week(
             workflow_hint.coverage, initial
         )
-        next_week = last.next() if last is not None else initial
-        if job_hint.published_at is None and next_week != week:
-            raise ValueError(
-                f'cannot skip contiguous publication cursor: {next_week}'
-            )
         snapshot = repository.get_for_update(workflow_hint.coverage, week)
         if (
             snapshot is None
@@ -234,6 +229,11 @@ def confirm(
         )
         if job is None:
             raise ValueError('analysis job does not exist')
+        next_week = last.next() if last is not None else initial
+        if job.published_at is None and next_week != week:
+            raise ValueError(
+                f'cannot skip contiguous publication cursor: {next_week}'
+            )
         if job.output_dir != job_hint.output_dir:
             raise ValueError(
                 'analysis output directory changed during confirm'

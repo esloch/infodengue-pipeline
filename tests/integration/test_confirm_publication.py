@@ -379,6 +379,27 @@ def test_confirm_rejects_output_directory_changed_after_validation(
         assert job.published_at is None
 
 
+def test_confirm_still_rejects_noncontiguous_unpublished_job(
+    sessions, work_factory, completed_event, tmp_path, monkeypatch
+):
+    """Locking the analysis row does not authorize skipping a week."""
+    settings, job_id, _root = build_job(
+        sessions, work_factory, completed_event, tmp_path
+    )
+    settings.analysis_initial_epiweek = 202644
+    monkeypatch.setattr(
+        publication, 'validate_persisted_week', lambda *_: None
+    )
+    with pytest.raises(ValueError, match='cannot skip contiguous'):
+        publication.confirm(
+            sessions, settings, job_id, Epiweek.parse(202645), object()
+        )
+    with sessions() as session:
+        job = session.get(AnalysisJobRow, job_id)
+        assert job is not None
+        assert job.published_at is None
+
+
 def test_confirm_requires_current_input_fingerprint(
     sessions, work_factory, completed_event, tmp_path, monkeypatch
 ):
