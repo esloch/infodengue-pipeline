@@ -107,27 +107,35 @@ The host-side coordinator is invoked with
 `uv run infodengue-pipeline publish-analysis-once`. It processes no more than
 one job. Automatic execution remains disabled unless
 `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_ENABLED=true` is explicitly set.
-Configure `ANALYSIS_PUBLICATION_RUNTIME` to the pinned analysis Conda runtime,
-`ANALYSIS_PUBLICATION_CONDA_EXECUTABLE` to the host Conda executable,
-`ANALYSIS_PUBLICATION_DATABASE_URL` to a dedicated writer for the same
-scientific database as the read-only `ANALYSIS_DATABASE_URL`,
-`ANALYSIS_PUBLICATION_ARCHIVE_ROOT` to the archive destination,
-`ANALYSIS_PUBLICATION_RUNTIME_ROOT` to the AlertaDengue checkout,
-`ANALYSIS_PUBLICATION_SCIENCE_ROOT` to the checkout at
+Configure `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_RUNTIME` to the pinned
+analysis Conda runtime,
+`INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_CONDA_EXECUTABLE` to the host Conda
+executable,
+`INFODENGUE_PIPELINE_DATABASE_URL` explicitly for the pipeline state
+database, `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_DATABASE_URL` to a
+dedicated writer for the same scientific database as the read-only
+`INFODENGUE_PIPELINE_ANALYSIS_DATABASE_URL`,
+`INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_ARCHIVE_ROOT` to the archive
+destination, `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_RUNTIME_ROOT` to the
+AlertaDengue checkout, `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_SCIENCE_ROOT`
+to the checkout at
 `78114fbd497e3b447c942590361a860ea5fa241f`, and
-`ANALYSIS_PUBLICATION_TARGET` to the explicit runtime target. The target must
-match the pipeline environment. Existing analysis image, output root, initial
-week, and maximum authorized week settings are also required. A read-only
-database probe checks credentials and confirms both scientific URLs name the
-same host, port, and database before a job can be claimed.
+`INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_TARGET` to the explicit runtime
+target. The target is
+selected independently from the pipeline profile because a pipeline on the
+staging host can publish to a different authorized runtime. Existing analysis
+image, output root, initial week, and maximum authorized week settings are
+also required. A read-only probe checks both scientific URLs, then queries the
+selected Compose `web` service and compares PostgreSQL server address, port,
+database name and OID, and server start time before a job can be claimed.
 
 Put these values in a protected host-only environment file. Set
 `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_ENABLED=true` only for an explicitly
 approved runtime. The host account needs read access to analysis attempts and
 the pinned scientific checkout, write access to each attempt's
 `publication/<uuid>` output subtree, the configured archive, and the
-`static/img/incidence_maps` runtime subtree, plus network access to the
-scientific database and configured runtime's existing Docker Compose
+`AlertaDengue/static/img/incidence_maps` runtime subtree, plus network access
+to the scientific database and configured runtime's existing Docker Compose
 services. Keep publication credentials out of the analysis worker. The
 configured archive and runtime destinations are pinned in each publication
 record and cannot change on retry.
@@ -135,12 +143,14 @@ record and cannot change on retry.
 The coordinator calls the pinned loader and map tasks directly. It archives
 the 27 current-week state RData files as
 `alertas_YYYYWW.tar.gz`, with members under `YYYYWW/`, using a temporary file
-on the archive destination filesystem and atomic publication. Existing
-archives are reused only when every member matches its source hash; conflicts
-are rejected. National RData remains in its existing analysis output path.
+on the archive destination filesystem and atomic no-overwrite publication.
+Existing archives are reused only when every member matches its source hash;
+conflicts are rejected. National RData remains in its existing analysis output
+path.
 Generated national and state maps are isolated under the selected publication
-attempt and copied atomically into `static/img/incidence_maps/country` and
-`state`. The two national and 54 state map names and hashes are checked, and
+generation attempt and copied atomically into
+`AlertaDengue/static/img/incidence_maps/country` and `state`. The two national
+and 54 state map names and hashes are checked, and
 unrelated assets such as zika maps are retained. The existing
 `makim deployment.refresh-runtime --env TARGET --week YYYYWW` task handles
 materialized views, collectstatic, cache refresh, and runtime validation.

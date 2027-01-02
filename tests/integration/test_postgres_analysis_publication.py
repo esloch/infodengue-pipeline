@@ -31,10 +31,18 @@ from infodengue_pipeline.models import (
     WorkflowStatus,
 )
 from infodengue_pipeline.production import confirm_publication
+from infodengue_pipeline.production.confirm_publication import (
+    artifact_hashes,
+    map_artifact_hashes,
+    source_artifact_hashes,
+)
+from infodengue_pipeline.production.publication_coordinator import (
+    PublicationCoordinator,
+)
 from infodengue_pipeline.production.publication_jobs import (
     AnalysisPublicationJobs,
 )
-from sqlalchemy import create_engine, delete, func, select, text
+from sqlalchemy import create_engine, delete, event, func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -428,6 +436,352 @@ def test_postgres_concurrent_claims_persist_one_publication_row(
                     session.flush()
     finally:
         with sessions.begin() as session:
+            session.execute(
+                delete(AnalysisPublicationJobRow).where(
+                    AnalysisPublicationJobRow.analysis_job_id == analysis_id
+                )
+            )
+            session.execute(
+                delete(AnalysisJobRow).where(
+                    AnalysisJobRow.job_id == analysis_id
+                )
+            )
+            session.execute(
+                delete(WorkflowInputRow).where(
+                    WorkflowInputRow.workflow_id == workflow_id
+                )
+            )
+            session.execute(
+                delete(WorkflowRow).where(
+                    WorkflowRow.workflow_id == workflow_id
+                )
+            )
+        engine.dispose()
+
+
+def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
+    """The coordinator refreshes identity in the cursor-first lock order."""
+    database_url = os.environ.get('INFODENGUE_PIPELINE_TEST_POSTGRES_URL')
+    if not database_url:
+        pytest.skip('disposable PostgreSQL URL is not configured')
+    database = make_url(database_url).database
+    if not database or 'test' not in database:
+        pytest.fail('publication locking test requires a disposable test DB')
+    engine = create_engine(database_url, pool_pre_ping=True)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    with engine.connect() as connection:
+        revision = connection.scalar(
+            text('SELECT version_num FROM alembic_version')
+        )
+        used = set(
+            connection.scalars(
+                select(WorkflowRow.epiweek).where(
+                    WorkflowRow.coverage == Coverage.BR
+                )
+            ).all()
+        )
+    if revision != '0006_analysis_publication_jobs':
+        engine.dispose()
+        pytest.fail('test database must be migrated to current head')
+    week = next(
+        Epiweek.parse(value)
+        for value in range(209901, 209953)
+        if value not in used
+    )
+    workflow_id, analysis_id = uuid4(), uuid4()
+    completed_at = datetime.now(timezone.utc)
+    inputs = {
+        disease: IngestionInput(uuid4(), f'lock-{disease.value}', completed_at)
+        for disease in (Disease.DENGUE, Disease.CHIKUNGUNYA)
+    }
+    fingerprint = Readiness(Coverage.BR, week, inputs).input_fingerprint
+    assert fingerprint is not None
+    output = tmp_path / 'analysis'
+    state_dir = output / 'alertas' / str(week)
+    state_dir.mkdir(parents=True)
+    for coverage in Coverage:
+        if coverage is not Coverage.BR:
+            (state_dir / f'ale-{coverage.value}-{week}.RData').write_bytes(
+                coverage.value.encode()
+            )
+    national = output / 'alertas' / 'BR'
+    national.mkdir(parents=True)
+    (national / f'ale-BR-{week}.RData').write_bytes(b'national')
+    sql = output / 'sql'
+    sql.mkdir()
+    (sql / 'output_dengue.sql').write_bytes(b'dengue')
+    (sql / 'output_chik.sql').write_bytes(b'chikungunya')
+    try:
+        with sessions.begin() as session:
+            session.add(
+                WorkflowRow(
+                    workflow_id=workflow_id,
+                    coverage=Coverage.BR,
+                    epiweek=int(week),
+                    status=WorkflowStatus.SUCCEEDED,
+                    queued_fingerprint=fingerprint,
+                )
+            )
+            for disease, item in inputs.items():
+                session.add(
+                    WorkflowInputRow(
+                        workflow_input_id=uuid4(),
+                        workflow_id=workflow_id,
+                        disease=disease,
+                        run_id=item.run_id,
+                        fingerprint=item.fingerprint,
+                        completed_at=item.completed_at,
+                    )
+                )
+            session.flush()
+            session.add(
+                AnalysisJobRow(
+                    job_id=analysis_id,
+                    workflow_id=workflow_id,
+                    input_fingerprint=fingerprint,
+                    status=AnalysisJobStatus.SUCCEEDED,
+                    image='analysis:publication-test',
+                    cores=1,
+                    load=False,
+                    output_dir=str(output),
+                    attempts=1,
+                    exit_code=0,
+                )
+            )
+        jobs = AnalysisPublicationJobs(
+            sessions,
+            initial_week=week,
+            max_week=week,
+            enabled=True,
+            expected_image='analysis:publication-test',
+            runtime_available=True,
+            output_root=tmp_path,
+        )
+        publication_id = jobs.claim_next()
+        assert publication_id is not None
+        coordinator = PublicationCoordinator(
+            sessions,
+            Settings(
+                _env_file=None,
+                analysis_initial_epiweek=int(week),
+                analysis_max_epiweek=int(week),
+                analysis_image='analysis:publication-test',
+                analysis_output_root=tmp_path,
+            ),
+        )
+        statements = []
+
+        def capture(_conn, _cursor, statement, _params, _context, _many):
+            statements.append(statement.lower())
+
+        event.listen(engine, 'before_cursor_execute', capture)
+        publication, analysis, actual_output, _ = coordinator._identity(
+            publication_id,
+            expected_attempt=1,
+            expected_stage=AnalysisPublicationStage.VALIDATE,
+        )
+        assert (
+            publication.analysis_job_id == analysis_id
+            and analysis.job_id == analysis_id
+            and actual_output == output
+        )
+        locks = [
+            statement
+            for statement in statements
+            if 'pg_advisory_xact_lock' in statement
+            or 'for update' in statement
+        ]
+        workflow_lock = next(
+            i
+            for i, sql_statement in enumerate(locks)
+            if 'workflow' in sql_statement and 'for update' in sql_statement
+        )
+        analysis_lock = next(
+            i
+            for i, sql_statement in enumerate(locks)
+            if 'analysis_job' in sql_statement
+            and 'for update' in sql_statement
+        )
+        publication_lock = next(
+            i
+            for i, sql_statement in enumerate(locks)
+            if 'analysis_publication_job' in sql_statement
+            and 'for update' in sql_statement
+        )
+        assert locks[0].find('pg_advisory_xact_lock') >= 0
+        assert (
+            locks.index(
+                next(item for item in locks if 'pg_advisory_xact_lock' in item)
+            )
+            < workflow_lock
+            < analysis_lock
+            < publication_lock
+        )
+        with pytest.raises(ValueError, match='identity or authorization'):
+            coordinator._identity(
+                publication_id,
+                expected_attempt=2,
+                expected_stage=AnalysisPublicationStage.VALIDATE,
+            )
+        event.remove(engine, 'before_cursor_execute', capture)
+
+        runtime = tmp_path / 'runtime'
+        generated = (
+            output
+            / 'publication'
+            / str(publication_id)
+            / 'attempt-1'
+            / 'incidence_maps'
+        )
+        published = (
+            runtime / 'AlertaDengue' / 'static' / 'img' / 'incidence_maps'
+        )
+        for disease in ('dengue', 'chikungunya'):
+            source = (
+                generated / 'country' / f'incidence_Nacional_{disease}.png'
+            )
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(f'national-{disease}'.encode())
+            destination = published / 'country' / source.name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+        for coverage in Coverage:
+            if coverage is Coverage.BR:
+                continue
+            for disease in ('dengue', 'chikungunya'):
+                name = f'incidence_{coverage.value}_{disease}.png'
+                source = generated / 'state' / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(f'{coverage.value}-{disease}'.encode())
+                destination = published / 'state' / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(source.read_bytes())
+        generated_hashes = map_artifact_hashes(generated)
+        source_hashes = source_artifact_hashes(output, tmp_path, week)
+        sql_hashes = artifact_hashes(
+            output, tmp_path, week, map_directory=generated
+        )
+        with sessions.begin() as session:
+            row = session.get(AnalysisPublicationJobRow, publication_id)
+            assert row is not None
+            row.evidence = {
+                **row.evidence,
+                'destinations': {'runtime_root': str(runtime)},
+            }
+        for stage in (
+            AnalysisPublicationStage.VALIDATE,
+            AnalysisPublicationStage.LOAD_SQL,
+            AnalysisPublicationStage.ARCHIVE,
+            AnalysisPublicationStage.GENERATE_MAPS,
+            AnalysisPublicationStage.PUBLISH_MAPS,
+            AnalysisPublicationStage.REFRESH_RUNTIME,
+        ):
+            evidence = {'ok': True}
+            if stage is AnalysisPublicationStage.VALIDATE:
+                evidence = source_hashes
+            elif stage is AnalysisPublicationStage.LOAD_SQL:
+                evidence = sql_hashes
+            elif stage is AnalysisPublicationStage.GENERATE_MAPS:
+                evidence = {
+                    'attempt': 1,
+                    'count': 56,
+                    'sha256': generated_hashes,
+                }
+            elif stage is AnalysisPublicationStage.PUBLISH_MAPS:
+                evidence = {'count': 56, 'sha256': generated_hashes}
+            elif stage is AnalysisPublicationStage.REFRESH_RUNTIME:
+                evidence = {
+                    'exit_code': 0,
+                    'target': 'staging',
+                    'week': int(week),
+                }
+            assert jobs.complete_stage(
+                publication_id,
+                expected_attempt=1,
+                stage=stage,
+                evidence=evidence,
+            )
+        with engine.begin() as connection:
+            connection.execute(text('CREATE SCHEMA IF NOT EXISTS "Municipio"'))
+            connection.execute(
+                text(
+                    'CREATE TABLE IF NOT EXISTS '
+                    '"Municipio"."Historico_alerta" '
+                    '("SE" integer, municipio_geocodigo integer)'
+                )
+            )
+            connection.execute(
+                text(
+                    'CREATE TABLE IF NOT EXISTS '
+                    '"Municipio"."Historico_alerta_chik" '
+                    '("SE" integer, municipio_geocodigo integer)'
+                )
+            )
+            for table in ('Historico_alerta', 'Historico_alerta_chik'):
+                connection.execute(
+                    text(
+                        f'INSERT INTO "Municipio"."{table}" '
+                        '("SE", municipio_geocodigo) '
+                        'SELECT :week, generate_series(1, 5570)'
+                    ),
+                    {'week': int(week)},
+                )
+        history_engine = create_engine(
+            database_url,
+            pool_pre_ping=True,
+            connect_args={'options': '-c default_transaction_read_only=on'},
+        )
+        try:
+            assert confirm_publication.confirm_automatic(
+                sessions,
+                Settings(
+                    _env_file=None,
+                    analysis_initial_epiweek=int(week),
+                    analysis_output_root=tmp_path,
+                ),
+                publication_id,
+                analysis_id,
+                week,
+                history_engine,
+                expected_attempt=1,
+            )
+        finally:
+            history_engine.dispose()
+        with sessions() as session:
+            confirmed_job = session.get(AnalysisJobRow, analysis_id)
+            confirmed_publication = session.get(
+                AnalysisPublicationJobRow, publication_id
+            )
+            assert confirmed_job is not None and confirmed_job.published_at
+            assert confirmed_publication is not None
+            assert (
+                confirmed_publication.status
+                is AnalysisPublicationStatus.SUCCEEDED
+            )
+            assert (
+                confirmed_publication.evidence['generate_maps']['sha256']
+                == (confirmed_publication.evidence['publish_maps']['sha256'])
+            )
+            assert (
+                SqlWorkflowRepository(session).last_persisted_analysis_week(
+                    Coverage.BR, week
+                )
+                == week
+            )
+    finally:
+        with sessions.begin() as session:
+            for table in ('Historico_alerta', 'Historico_alerta_chik'):
+                if session.scalar(
+                    text('SELECT to_regclass(:name)'),
+                    {'name': f'"Municipio"."{table}"'},
+                ):
+                    session.execute(
+                        text(
+                            f'DELETE FROM "Municipio"."{table}" '
+                            'WHERE "SE" = :week'
+                        ),
+                        {'week': int(week)},
+                    )
             session.execute(
                 delete(AnalysisPublicationJobRow).where(
                     AnalysisPublicationJobRow.analysis_job_id == analysis_id

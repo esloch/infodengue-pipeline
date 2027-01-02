@@ -34,11 +34,6 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: AlertaDengue/AlertaDengueAnalise
-          ref: 78114fbd497e3b447c942590361a860ea5fa241f
-          path: analysis-source
       - name: Install PostgreSQL client for pinned loader integration
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - uses: astral-sh/setup-uv@v6
@@ -52,6 +47,11 @@ jobs:
         env:
           INFODENGUE_PIPELINE_DATABASE_URL: postgresql+psycopg://pipeline_test:pipeline_test@localhost:5432/pipeline_test
         run: uv run alembic upgrade head
+      - uses: actions/checkout@v4
+        with:
+          repository: AlertaDengue/AlertaDengueAnalise
+          ref: 78114fbd497e3b447c942590361a860ea5fa241f
+          path: analysis-source
       - name: Tests and coverage
         env:
           INFODENGUE_PIPELINE_TEST_POSTGRES_URL: postgresql+psycopg://pipeline_test:pipeline_test@localhost:5432/pipeline_test
