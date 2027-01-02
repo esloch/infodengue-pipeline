@@ -554,9 +554,7 @@ def test_old_job_completion_does_not_replace_newer_ready_fingerprint(
             'run_id': uuid4(),
             'event_id': uuid4(),
             'fingerprint': 'newer-input',
-            'completed_at': datetime.now(timezone.utc).replace(
-                year=2027, month=1, day=1
-            ),
+            'completed_at': datetime.now(timezone.utc) + timedelta(days=1),
         }
     )
     CoordinateEpiweek(
@@ -630,9 +628,7 @@ def test_stale_failed_retry_preserves_job_state_and_artifacts(
             'run_id': uuid4(),
             'event_id': uuid4(),
             'fingerprint': 'newer-input',
-            'completed_at': datetime.now(timezone.utc).replace(
-                year=2027, month=1, day=1
-            ),
+            'completed_at': datetime.now(timezone.utc) + timedelta(days=1),
         }
     )
     CoordinateEpiweek(
