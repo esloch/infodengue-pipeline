@@ -103,20 +103,69 @@ week, the configured analysis image identity, a mounted authorized output
 root, and all 27 current-week state RData files, national RData, and both SQL
 files. A missing or changed input does not create a publication claim.
 
-The operational coordinator is not implemented, so this state machine cannot
-publish automatically. The pinned analysis checkout
-`78114fbd497e3b447c942590361a860ea5fa241f` and runtime checkout were inspected
-read-only. Their verified command interfaces are `makim pipeline.load-alertas
---week YYYYWW`, `makim pipeline.maps-br --week YYYYWW --diseases dengue,chikungunya
---window-weeks 4 --output-dir <directory>`, `makim pipeline.maps-state --week
-YYYYWW --states ALL --diseases dengue,chikungunya --window-weeks 4
---output-dir <directory>`, and `makim deployment.refresh-runtime --env
-<target> --week YYYYWW`. No existing archive convention was found. This
-checkout also has no configured host archive/map destination, publication-only
-scientific database role, or explicitly authorized runtime target. Keep
-publication disabled and do not grant write or Docker access to the analysis
-worker. The manual confirmation command remains the available production
-contract.
+The host-side coordinator is invoked with
+`uv run infodengue-pipeline publish-analysis-once`. It processes no more than
+one job. Automatic execution remains disabled unless
+`INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_ENABLED=true` is explicitly set.
+Configure `ANALYSIS_PUBLICATION_RUNTIME` to the pinned analysis Conda runtime,
+`ANALYSIS_PUBLICATION_CONDA_EXECUTABLE` to the host Conda executable,
+`ANALYSIS_PUBLICATION_DATABASE_URL` to a dedicated writer for the same
+scientific database as the read-only `ANALYSIS_DATABASE_URL`,
+`ANALYSIS_PUBLICATION_ARCHIVE_ROOT` to the archive destination,
+`ANALYSIS_PUBLICATION_RUNTIME_ROOT` to the AlertaDengue checkout,
+`ANALYSIS_PUBLICATION_SCIENCE_ROOT` to the checkout at
+`78114fbd497e3b447c942590361a860ea5fa241f`, and
+`ANALYSIS_PUBLICATION_TARGET` to the explicit runtime target. The target must
+match the pipeline environment. Existing analysis image, output root, initial
+week, and maximum authorized week settings are also required. A read-only
+database probe checks credentials and confirms both scientific URLs name the
+same host, port, and database before a job can be claimed.
+
+Put these values in a protected host-only environment file. Set
+`INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_ENABLED=true` only for an explicitly
+approved runtime. The host account needs read access to analysis attempts and
+the pinned scientific checkout, write access to each attempt's
+`publication/<uuid>` output subtree, the configured archive, and the
+`static/img/incidence_maps` runtime subtree, plus network access to the
+scientific database and configured runtime's existing Docker Compose
+services. Keep publication credentials out of the analysis worker. The
+configured archive and runtime destinations are pinned in each publication
+record and cannot change on retry.
+
+The coordinator calls the pinned loader and map tasks directly. It archives
+the 27 current-week state RData files as
+`alertas_YYYYWW.tar.gz`, with members under `YYYYWW/`, using a temporary file
+on the archive destination filesystem and atomic publication. Existing
+archives are reused only when every member matches its source hash; conflicts
+are rejected. National RData remains in its existing analysis output path.
+Generated national and state maps are isolated under the selected publication
+attempt and copied atomically into `static/img/incidence_maps/country` and
+`state`. The two national and 54 state map names and hashes are checked, and
+unrelated assets such as zika maps are retained. The existing
+`makim deployment.refresh-runtime --env TARGET --week YYYYWW` task handles
+materialized views, collectstatic, cache refresh, and runtime validation.
+
+For retry, use
+`uv run infodengue-pipeline retry-analysis-publication --publication-id UUID
+--expected-attempt N`. Add `--reconciled` only after external effects for that
+attempt are inspected and recorded. If the coordinator was interrupted while
+RUNNING, first establish that its process tree has stopped and provide
+`--execution-confirmed-stopped`; uncertain SQL outcomes must be reconciled
+against the scientific database and must never be blindly replayed. Completed
+stage evidence is retained and verified stages are skipped. A lock in both
+the runtime and archive destinations prevents concurrent executors from
+publishing to the same target.
+
+Scheduling is opt-in through the host-side systemd oneshot and timer templates
+`deploy/systemd/infodengue-analysis-publication.service` and
+`deploy/systemd/infodengue-analysis-publication.timer`; the disabled-by-default
+environment template is `deploy/systemd/analysis-publication.env.example`.
+Install the files as user units and copy the environment file to
+`%h/.config/infodengue/analysis-publication.env` with mode `0600`. They are not
+installed or enabled by the development workflow. Operators may enable the
+timer after a staging rehearsal; each tick invokes one bounded coordinator
+run. All default configurations keep automatic publication disabled, and the
+analysis worker receives no Docker socket or publication credentials.
 
 The intended order is artifact validation, atomic two-disease SQL loading,
 RData archive, national and state map generation, safe map asset replacement,
@@ -130,10 +179,9 @@ age or assume a failed SQL client means its transaction rolled back.
 
 Inspect stage state with `uv run makim prod.status`. It shows publication ID,
 analysis job ID, week, analysis attempt, status, current and completed stages,
-publication attempt count, and sanitized failure text. The database service
-exposes guarded retry state transitions, but no host coordinator or operator
-retry command is deployed. Rollback of SQL rows, archives, published static
-assets, or a runtime refresh is not automatic; reconcile the exact attempt
+publication attempt count, and sanitized failure text. The host CLI exposes
+guarded retry and interrupted-run fencing. Rollback of SQL rows, archives,
+published static assets, or a runtime refresh is not automatic; reconcile the exact attempt
 and restore only through the owning service's accepted procedure.
 
 Staging acceptance must use a disposable pipeline PostgreSQL database and

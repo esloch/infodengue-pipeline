@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for one authorized analysis publication
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=false
+Unit=infodengue-analysis-publication.service
+
+[Install]
+WantedBy=timers.target
