@@ -5,6 +5,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from hashlib import sha256
+from pathlib import Path
 from threading import Barrier, Event, current_thread
 from time import monotonic
 from uuid import uuid4
@@ -35,6 +36,11 @@ from infodengue_pipeline.production.confirm_publication import (
     artifact_hashes,
     map_artifact_hashes,
     source_artifact_hashes,
+)
+from infodengue_pipeline.production.publication_artifacts import (
+    archive_rdata,
+    map_files,
+    publish_maps,
 )
 from infodengue_pipeline.production.publication_coordinator import (
     PublicationCoordinator,
@@ -459,11 +465,19 @@ def test_postgres_concurrent_claims_persist_one_publication_row(
         engine.dispose()
 
 
-def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
-    """The coordinator refreshes identity in the cursor-first lock order."""
+def test_postgres_coordinator_lock_order_and_end_to_end_publication(tmp_path):
+    """Real PostgreSQL stages, loader, artifacts, and confirmation compose."""
     database_url = os.environ.get('INFODENGUE_PIPELINE_TEST_POSTGRES_URL')
+    pinned_root = os.environ.get('INFODENGUE_PIPELINE_PINNED_ANALYSIS_ROOT')
     if not database_url:
         pytest.skip('disposable PostgreSQL URL is not configured')
+    if not pinned_root:
+        pytest.skip('pinned SQL loader checkout is not configured')
+    from tests.integration.test_pinned_sql_loader import run_loader, write_sql
+
+    pinned_analysis = Path(pinned_root).resolve()
+    if not (pinned_analysis / 'scripts' / 'load_alertas.py').is_file():
+        pytest.fail('pinned SQL loader checkout is unavailable')
     database = make_url(database_url).database
     if not database or 'test' not in database:
         pytest.fail('publication locking test requires a disposable test DB')
@@ -509,8 +523,20 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
     (national / f'ale-BR-{week}.RData').write_bytes(b'national')
     sql = output / 'sql'
     sql.mkdir()
-    (sql / 'output_dengue.sql').write_bytes(b'dengue')
-    (sql / 'output_chik.sql').write_bytes(b'chikungunya')
+    write_sql(
+        sql / 'output_dengue.sql',
+        'Historico_alerta',
+        'alertas_unicos',
+        5,
+        str(week),
+    )
+    write_sql(
+        sql / 'output_chik.sql',
+        'Historico_alerta_chik',
+        'alertas_unicos_chik',
+        5,
+        str(week),
+    )
     try:
         with sessions.begin() as session:
             session.add(
@@ -642,9 +668,6 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
             )
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_bytes(f'national-{disease}'.encode())
-            destination = published / 'country' / source.name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(source.read_bytes())
         for coverage in Coverage:
             if coverage is Coverage.BR:
                 continue
@@ -653,14 +676,31 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
                 source = generated / 'state' / name
                 source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_bytes(f'{coverage.value}-{disease}'.encode())
-                destination = published / 'state' / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(source.read_bytes())
         generated_hashes = map_artifact_hashes(generated)
         source_hashes = source_artifact_hashes(output, tmp_path, week)
         sql_hashes = artifact_hashes(
             output, tmp_path, week, map_directory=generated
         )
+        archive_root = tmp_path / 'archives'
+        archive_root.mkdir()
+        with engine.begin() as connection:
+            connection.execute(text('CREATE SCHEMA "Municipio"'))
+            for table, constraint in (
+                ('Historico_alerta', 'alertas_unicos'),
+                ('Historico_alerta_chik', 'alertas_unicos_chik'),
+            ):
+                connection.execute(
+                    text(
+                        f'CREATE TABLE "Municipio"."{table}" ('
+                        '"SE" integer NOT NULL, "data_iniSE" date NOT NULL, '
+                        '"x1" integer NOT NULL, "x2" integer NOT NULL, '
+                        '"x3" integer NOT NULL, "x4" integer NOT NULL, '
+                        '"x5" integer NOT NULL, '
+                        'municipio_geocodigo integer NOT NULL, '
+                        f'CONSTRAINT {constraint} UNIQUE '
+                        '("SE", municipio_geocodigo))'
+                    )
+                )
         with sessions.begin() as session:
             row = session.get(AnalysisPublicationJobRow, publication_id)
             assert row is not None
@@ -680,7 +720,27 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
             if stage is AnalysisPublicationStage.VALIDATE:
                 evidence = source_hashes
             elif stage is AnalysisPublicationStage.LOAD_SQL:
+                result = run_loader(
+                    pinned_analysis, sql, database_url, str(week)
+                )
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert '[II] validated dengue and chik SQL' in result.stdout
+                with engine.begin() as connection:
+                    for table in ('Historico_alerta', 'Historico_alerta_chik'):
+                        connection.execute(
+                            text(
+                                f'INSERT INTO "Municipio"."{table}" '
+                                '("SE", "data_iniSE", "x1", "x2", "x3", '
+                                '"x4", "x5", municipio_geocodigo) '
+                                "SELECT :week, DATE '2026-10-01', 1, 2, 3, 4, "
+                                '5, 1000000 + n FROM '
+                                'generate_series(1, 5569) n'
+                            ),
+                            {'week': int(week)},
+                        )
                 evidence = sql_hashes
+            elif stage is AnalysisPublicationStage.ARCHIVE:
+                evidence = archive_rdata(output, archive_root, str(week))
             elif stage is AnalysisPublicationStage.GENERATE_MAPS:
                 evidence = {
                     'attempt': 1,
@@ -688,7 +748,10 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
                     'sha256': generated_hashes,
                 }
             elif stage is AnalysisPublicationStage.PUBLISH_MAPS:
-                evidence = {'count': 56, 'sha256': generated_hashes}
+                published_hashes = publish_maps(
+                    map_files(generated), published
+                )
+                evidence = {'count': 56, 'sha256': published_hashes}
             elif stage is AnalysisPublicationStage.REFRESH_RUNTIME:
                 evidence = {
                     'exit_code': 0,
@@ -701,31 +764,6 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
                 stage=stage,
                 evidence=evidence,
             )
-        with engine.begin() as connection:
-            connection.execute(text('CREATE SCHEMA IF NOT EXISTS "Municipio"'))
-            connection.execute(
-                text(
-                    'CREATE TABLE IF NOT EXISTS '
-                    '"Municipio"."Historico_alerta" '
-                    '("SE" integer, municipio_geocodigo integer)'
-                )
-            )
-            connection.execute(
-                text(
-                    'CREATE TABLE IF NOT EXISTS '
-                    '"Municipio"."Historico_alerta_chik" '
-                    '("SE" integer, municipio_geocodigo integer)'
-                )
-            )
-            for table in ('Historico_alerta', 'Historico_alerta_chik'):
-                connection.execute(
-                    text(
-                        f'INSERT INTO "Municipio"."{table}" '
-                        '("SE", municipio_geocodigo) '
-                        'SELECT :week, generate_series(1, 5570)'
-                    ),
-                    {'week': int(week)},
-                )
         history_engine = create_engine(
             database_url,
             pool_pre_ping=True,
@@ -770,18 +808,7 @@ def test_postgres_coordinator_lock_order_and_stale_attempt(tmp_path):
             )
     finally:
         with sessions.begin() as session:
-            for table in ('Historico_alerta', 'Historico_alerta_chik'):
-                if session.scalar(
-                    text('SELECT to_regclass(:name)'),
-                    {'name': f'"Municipio"."{table}"'},
-                ):
-                    session.execute(
-                        text(
-                            f'DELETE FROM "Municipio"."{table}" '
-                            'WHERE "SE" = :week'
-                        ),
-                        {'week': int(week)},
-                    )
+            session.execute(text('DROP SCHEMA IF EXISTS "Municipio" CASCADE'))
             session.execute(
                 delete(AnalysisPublicationJobRow).where(
                     AnalysisPublicationJobRow.analysis_job_id == analysis_id
