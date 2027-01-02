@@ -59,6 +59,82 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 
+def create_municipio_schema(engine) -> bool:
+    """Create the disposable historical schema and return after commit."""
+    with engine.begin() as connection:
+        if connection.scalar(
+            text('SELECT to_regnamespace(\'"Municipio"\') IS NOT NULL')
+        ):
+            raise ValueError('test database already has Municipio schema')
+        connection.execute(text('CREATE SCHEMA "Municipio"'))
+        for table, constraint in (
+            ('Historico_alerta', 'alertas_unicos'),
+            ('Historico_alerta_chik', 'alertas_unicos_chik'),
+        ):
+            connection.execute(
+                text(
+                    f'CREATE TABLE "Municipio"."{table}" ('
+                    '"SE" integer NOT NULL, "data_iniSE" date NOT NULL, '
+                    '"x1" integer NOT NULL, "x2" integer NOT NULL, '
+                    '"x3" integer NOT NULL, "x4" integer NOT NULL, '
+                    '"x5" integer NOT NULL, '
+                    'municipio_geocodigo integer NOT NULL, '
+                    f'CONSTRAINT {constraint} UNIQUE '
+                    '("SE", municipio_geocodigo))'
+                )
+            )
+    # Reaching here proves the schema and tables committed successfully.
+    return True
+
+
+def test_publication_schema_setup_preserves_preexisting_schema():
+    """Reject an existing historical schema without changing its contents."""
+    database_url = os.environ.get('INFODENGUE_PIPELINE_TEST_POSTGRES_URL')
+    if not database_url:
+        pytest.skip('disposable PostgreSQL URL is not configured')
+    database = make_url(database_url).database
+    if not database or 'test' not in database:
+        pytest.fail('schema preservation test requires a disposable test DB')
+    engine = create_engine(database_url, pool_pre_ping=True)
+    owns_schema = False
+    try:
+        with engine.begin() as connection:
+            if connection.scalar(
+                text('SELECT to_regnamespace(\'"Municipio"\') IS NOT NULL')
+            ):
+                pytest.fail('schema preservation test requires a clean schema')
+            connection.execute(text('CREATE SCHEMA "Municipio"'))
+            connection.execute(
+                text(
+                    'CREATE TABLE "Municipio".schema_safety_probe '
+                    '(marker text PRIMARY KEY)'
+                )
+            )
+            connection.execute(
+                text(
+                    'INSERT INTO "Municipio".schema_safety_probe '
+                    "VALUES ('leave-this-row-alone')"
+                )
+            )
+        owns_schema = True
+
+        with pytest.raises(ValueError, match='already has Municipio schema'):
+            create_municipio_schema(engine)
+
+        with engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    text('SELECT marker FROM "Municipio".schema_safety_probe')
+                )
+                == 'leave-this-row-alone'
+            )
+    finally:
+        if owns_schema:
+            with engine.begin() as connection:
+                connection.execute(text('DROP SCHEMA "Municipio" CASCADE'))
+        engine.dispose()
+
+
 def test_postgres_concurrent_confirmations_are_idempotent(
     tmp_path, monkeypatch
 ) -> None:
@@ -595,6 +671,7 @@ def test_postgres_coordinator_lock_order_and_end_to_end_publication(tmp_path):
         if value not in used
     )
     workflow_id, analysis_id = uuid4(), uuid4()
+    municipio_schema_created = False
     completed_at = datetime.now(timezone.utc)
     inputs = {
         disease: IngestionInput(uuid4(), f'lock-{disease.value}', completed_at)
@@ -775,24 +852,7 @@ def test_postgres_coordinator_lock_order_and_end_to_end_publication(tmp_path):
         )
         archive_root = tmp_path / 'archives'
         archive_root.mkdir()
-        with engine.begin() as connection:
-            connection.execute(text('CREATE SCHEMA "Municipio"'))
-            for table, constraint in (
-                ('Historico_alerta', 'alertas_unicos'),
-                ('Historico_alerta_chik', 'alertas_unicos_chik'),
-            ):
-                connection.execute(
-                    text(
-                        f'CREATE TABLE "Municipio"."{table}" ('
-                        '"SE" integer NOT NULL, "data_iniSE" date NOT NULL, '
-                        '"x1" integer NOT NULL, "x2" integer NOT NULL, '
-                        '"x3" integer NOT NULL, "x4" integer NOT NULL, '
-                        '"x5" integer NOT NULL, '
-                        'municipio_geocodigo integer NOT NULL, '
-                        f'CONSTRAINT {constraint} UNIQUE '
-                        '("SE", municipio_geocodigo))'
-                    )
-                )
+        municipio_schema_created = create_municipio_schema(engine)
         with sessions.begin() as session:
             row = session.get(AnalysisPublicationJobRow, publication_id)
             assert row is not None
@@ -900,7 +960,8 @@ def test_postgres_coordinator_lock_order_and_end_to_end_publication(tmp_path):
             )
     finally:
         with sessions.begin() as session:
-            session.execute(text('DROP SCHEMA IF EXISTS "Municipio" CASCADE'))
+            if municipio_schema_created:
+                session.execute(text('DROP SCHEMA "Municipio" CASCADE'))
             session.execute(
                 delete(AnalysisPublicationJobRow).where(
                     AnalysisPublicationJobRow.analysis_job_id == analysis_id
