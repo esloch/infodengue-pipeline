@@ -42,6 +42,17 @@ class Settings(BaseSettings):
     incoming_root: Path = Path('.local/incoming')
     alerta_source_database_url: SecretStr | None = None
     analysis_database_url: SecretStr | None = None
+    analysis_publication_enabled: bool = False
+    analysis_publication_runtime: str | None = None
+    analysis_publication_conda_executable: Path | None = None
+    analysis_publication_database_url: SecretStr | None = None
+    analysis_publication_archive_root: Path | None = None
+    analysis_publication_runtime_root: Path | None = None
+    analysis_publication_science_root: Path | None = None
+    analysis_publication_target: Literal['dev', 'staging', 'prod'] | None = (
+        None
+    )
+    analysis_publication_timeout_seconds: int = Field(default=3600, ge=1)
     bulletin_history_database_url: SecretStr | None = None
     analysis_image: str | None = None  # Executing worker image provenance.
     analysis_output_root: Path = Path('.local/analysis-output')

@@ -1,5 +1,7 @@
 """Human-facing local operator commands."""
 
+from uuid import UUID
+
 import click
 
 from minio import Minio
@@ -109,3 +111,87 @@ def recover_analysis_job(
     click.echo(
         f'Analysis job {job_id} marked FAILED; explicit retry is separate.'
     )
+
+
+@app.command('publish-analysis-once')
+def publish_analysis_once() -> None:
+    """Publish at most one eligible analysis when explicitly enabled."""
+    from infodengue_pipeline.production.publication_coordinator import (
+        PublicationCoordinator,
+    )
+
+    settings = get_settings()
+    if not settings.analysis_publication_enabled:
+        raise click.ClickException(
+            'automatic analysis publication is disabled'
+        )
+    engine = create_engine(
+        settings.database_url.get_secret_value(), pool_pre_ping=True
+    )
+    try:
+        publication_id = PublicationCoordinator(
+            sessionmaker(engine, expire_on_commit=False), settings
+        ).run_one()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+    finally:
+        engine.dispose()
+    click.echo(
+        f'Published {publication_id}'
+        if publication_id
+        else 'No eligible publication'
+    )
+
+
+@app.command('retry-analysis-publication')
+@click.option('--publication-id', type=click.UUID, required=True)
+@click.option('--expected-attempt', type=click.IntRange(min=1), required=True)
+@click.option(
+    '--reconciled',
+    is_flag=True,
+    help=(
+        'Attest that uncertain external effects for this exact attempt '
+        'were reconciled.'
+    ),
+)
+@click.option(
+    '--execution-confirmed-stopped',
+    is_flag=True,
+    help=(
+        'Confirm the previous coordinator process and its children have '
+        'stopped.'
+    ),
+)
+def retry_analysis_publication(
+    publication_id: UUID,
+    expected_attempt: int,
+    reconciled: bool,
+    execution_confirmed_stopped: bool,
+) -> None:
+    """Guardedly resume one failed or reconciled publication attempt."""
+    from infodengue_pipeline.production.publication_coordinator import (
+        PublicationCoordinator,
+    )
+
+    settings = get_settings()
+    if not settings.analysis_publication_enabled:
+        raise click.ClickException(
+            'automatic analysis publication is disabled'
+        )
+    engine = create_engine(
+        settings.database_url.get_secret_value(), pool_pre_ping=True
+    )
+    try:
+        result = PublicationCoordinator(
+            sessionmaker(engine, expire_on_commit=False), settings
+        ).run_one(
+            retry_id=publication_id,
+            expected_attempt=expected_attempt,
+            reconciled=reconciled,
+            execution_confirmed_stopped=execution_confirmed_stopped,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+    finally:
+        engine.dispose()
+    click.echo(f'Publication resumed: {result}')

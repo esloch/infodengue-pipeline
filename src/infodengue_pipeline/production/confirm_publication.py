@@ -41,7 +41,11 @@ def sha256_file(path: Path) -> str:
 
 
 def artifact_hashes(
-    output_dir: Path, output_root: Path, week: Epiweek
+    output_dir: Path,
+    output_root: Path,
+    week: Epiweek,
+    *,
+    map_directory: Path | None = None,
 ) -> dict[str, str]:
     """Validate immutable inputs and generated map outputs."""
     root = output_dir.resolve(strict=True)
@@ -52,12 +56,13 @@ def artifact_hashes(
     br = root / 'alertas' / 'BR' / f'ale-BR-{week}.RData'
     if not br.is_file() or br.stat().st_size == 0:
         raise ValueError('national RData is missing or empty')
-    country = root / 'incidence_maps' / 'country'
+    maps = map_directory or root / 'incidence_maps'
+    country = maps / 'country'
     for disease in ('dengue', 'chikungunya'):
         png = country / f'incidence_Nacional_{disease}.png'
         if not png.is_file() or png.stat().st_size == 0:
             raise ValueError(f'missing national map for {disease}')
-    state_maps = list((root / 'incidence_maps' / 'state').glob('*.png'))
+    state_maps = list((maps / 'state').glob('*.png'))
     if len(state_maps) != 54 or any(p.stat().st_size == 0 for p in state_maps):
         raise ValueError('expected 54 nonempty state maps')
     files = {
@@ -67,6 +72,98 @@ def artifact_hashes(
     if any(not p.is_file() or p.stat().st_size == 0 for p in files.values()):
         raise ValueError('required scientific SQL files missing or empty')
     return {disease: sha256_file(path) for disease, path in files.items()}
+
+
+def expected_map_names() -> set[str]:
+    """Return the two national and 54 state dengue map paths."""
+    states = {
+        coverage.value for coverage in Coverage if coverage is not Coverage.BR
+    }
+    return {
+        f'country/incidence_Nacional_{disease}.png'
+        for disease in ('dengue', 'chikungunya')
+    } | {
+        f'state/incidence_{state}_{disease}.png'
+        for state in states
+        for disease in ('dengue', 'chikungunya')
+    }
+
+
+def map_artifact_hashes(
+    map_directory: Path, *, expected_names: set[str] | None = None
+) -> dict[str, str]:
+    """Validate the complete generated or published dengue map set."""
+    expected = expected_map_names()
+    found: dict[str, Path] = {}
+    for path in map_directory.rglob('*.png'):
+        relative = path.relative_to(map_directory).as_posix()
+        cursor = map_directory
+        has_symlink = cursor.is_symlink()
+        for part in Path(relative).parts:
+            cursor = cursor / part
+            has_symlink = has_symlink or cursor.is_symlink()
+        if has_symlink or not path.is_file() or path.stat().st_size == 0:
+            raise ValueError('map output contains an unsafe or empty file')
+        found[relative] = path
+    if expected_names is None and set(found) != expected:
+        raise ValueError('expected exactly 2 national and 54 state maps')
+    names = expected if expected_names is None else expected_names
+    if not names.issubset(found):
+        raise ValueError('expected map files are missing')
+    return {name: sha256_file(found[name]) for name in sorted(names)}
+
+
+def automatic_map_directories(
+    output_dir: Path, publication: AnalysisPublicationJobRow
+) -> tuple[Path, Path, dict[str, str]]:
+    """Resolve map paths only from the publication's recorded evidence."""
+    generated = publication.evidence.get(
+        AnalysisPublicationStage.GENERATE_MAPS.value
+    )
+    published = publication.evidence.get(
+        AnalysisPublicationStage.PUBLISH_MAPS.value
+    )
+    destinations = publication.evidence.get('destinations')
+    if not isinstance(generated, dict) or not isinstance(published, dict):
+        raise ValueError('automatic map evidence is missing')
+    if not isinstance(destinations, dict):
+        raise ValueError('automatic publication destinations are missing')
+    attempt = generated.get('attempt')
+    generated_hashes = generated.get('sha256')
+    published_hashes = published.get('sha256')
+    runtime_root = destinations.get('runtime_root')
+    if (
+        not isinstance(attempt, int)
+        or attempt < 1
+        or not isinstance(generated_hashes, dict)
+        or not isinstance(published_hashes, dict)
+        or generated_hashes != published_hashes
+        or not isinstance(runtime_root, str)
+    ):
+        raise ValueError('automatic map evidence is invalid')
+    generated_dir = generated_map_directory(
+        output_dir, publication.publication_id, attempt
+    )
+    published_dir = runtime_map_directory(Path(runtime_root))
+    return generated_dir, published_dir, generated_hashes
+
+
+def generated_map_directory(
+    output_dir: Path, publication_id: UUID, attempt: int
+) -> Path:
+    """Resolve isolated maps for one recorded publication attempt."""
+    return (
+        output_dir
+        / 'publication'
+        / str(publication_id)
+        / f'attempt-{attempt}'
+        / 'incidence_maps'
+    )
+
+
+def runtime_map_directory(runtime_root: Path) -> Path:
+    """Resolve the static source consumed by AlertaDengue runtime refresh."""
+    return runtime_root / 'AlertaDengue' / 'static' / 'img' / 'incidence_maps'
 
 
 def source_artifact_hashes(
@@ -186,8 +283,35 @@ def confirm(
         workflow_hint.epiweek,
         job_hint.output_dir,
     )
+    automatic_maps: tuple[Path, Path, dict[str, str]] | None = None
+    map_directory: Path | None = None
+    if publication_id is not None:
+        with sessions() as session:
+            publication_hint = session.get(
+                AnalysisPublicationJobRow, publication_id
+            )
+        if publication_hint is None:
+            raise ValueError('automatic publication does not exist')
+        automatic_maps = automatic_map_directories(
+            Path(job_hint.output_dir), publication_hint
+        )
+        map_directory, published_directory, expected_map_hashes = (
+            automatic_maps
+        )
+        if map_artifact_hashes(map_directory) != expected_map_hashes:
+            raise ValueError('generated map hashes do not match evidence')
+        if (
+            map_artifact_hashes(
+                published_directory, expected_names=set(expected_map_hashes)
+            )
+            != expected_map_hashes
+        ):
+            raise ValueError('published map hashes do not match evidence')
     hashes = artifact_hashes(
-        Path(job_hint.output_dir), settings.analysis_output_root, week
+        Path(job_hint.output_dir),
+        settings.analysis_output_root,
+        week,
+        map_directory=map_directory,
     )
     source_hashes = (
         source_artifact_hashes(
@@ -296,6 +420,20 @@ def confirm(
                 if publication_job is not None
                 else None
             )
+            generated_evidence = (
+                publication_job.evidence.get(
+                    AnalysisPublicationStage.GENERATE_MAPS.value
+                )
+                if publication_job is not None
+                else None
+            )
+            published_evidence = (
+                publication_job.evidence.get(
+                    AnalysisPublicationStage.PUBLISH_MAPS.value
+                )
+                if publication_job is not None
+                else None
+            )
             preflight_hashes = (
                 publication_job.evidence.get('preflight_source_sha256')
                 if publication_job is not None
@@ -334,6 +472,17 @@ def confirm(
                 )
                 or not isinstance(load_evidence, dict)
                 or not isinstance(runtime_evidence, dict)
+                or not isinstance(generated_evidence, dict)
+                or not isinstance(published_evidence, dict)
+                or automatic_maps is None
+                or generated_evidence.get('sha256') != automatic_maps[2]
+                or published_evidence.get('sha256') != automatic_maps[2]
+                or map_artifact_hashes(automatic_maps[0]) != automatic_maps[2]
+                or map_artifact_hashes(
+                    automatic_maps[1],
+                    expected_names=set(automatic_maps[2]),
+                )
+                != automatic_maps[2]
                 or source_hashes is None
                 or preflight_hashes != source_hashes
                 or validated_hashes != source_hashes

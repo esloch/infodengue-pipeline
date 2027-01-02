@@ -1,0 +1,14 @@
+[Unit]
+Description=Publish one authorized InfoDengue analysis
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/services/infodengue/infodengue-pipeline
+EnvironmentFile=%h/.config/infodengue/analysis-publication.env
+ExecStart=/opt/services/infodengue/infodengue-pipeline/.venv/bin/infodengue-pipeline publish-analysis-once
+TimeoutStartSec=7h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
