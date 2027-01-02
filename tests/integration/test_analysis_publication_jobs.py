@@ -239,6 +239,31 @@ def test_failed_stage_retry_preserves_verified_stage_evidence(
         assert 'preflight_source_sha256' in row.evidence
 
 
+def test_interrupted_publication_requires_operator_stopped_confirmation(
+    sessions, work_factory, completed_event, tmp_path
+):
+    """RUNNING work is fenced only after an operator confirms shutdown."""
+    build_success(sessions, work_factory, completed_event, tmp_path)
+    service = publication_service(sessions, output_root=tmp_path)
+    publication_id = service.claim_next()
+    assert publication_id is not None
+    assert not service.reconcile_interrupted(
+        publication_id,
+        expected_attempt=1,
+        execution_confirmed_stopped=False,
+    )
+    assert service.reconcile_interrupted(
+        publication_id,
+        expected_attempt=1,
+        execution_confirmed_stopped=True,
+    )
+    assert service.retry(
+        publication_id,
+        expected_attempt=1,
+        reconciliation_confirmed=True,
+    )
+
+
 def test_uncertain_sql_effect_requires_exact_attempt_reconciliation(
     sessions, work_factory, completed_event, tmp_path
 ):

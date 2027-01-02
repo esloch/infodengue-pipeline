@@ -60,6 +60,34 @@ def test_recover_analysis_job_requires_stopped_confirmation(
     assert 'execution-confirmed-stopped' in result.output
 
 
+def test_analysis_publication_commands_are_disabled_by_default(
+    monkeypatch,
+) -> None:
+    """Neither publication entrypoint opens the database when disabled."""
+    monkeypatch.setattr(cli, 'get_settings', lambda: Settings(_env_file=None))
+    monkeypatch.setattr(
+        cli,
+        'create_engine',
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError('disabled command must not connect')
+        ),
+    )
+    commands = (
+        ['publish-analysis-once'],
+        [
+            'retry-analysis-publication',
+            '--publication-id',
+            str(uuid4()),
+            '--expected-attempt',
+            '1',
+        ],
+    )
+    for command in commands:
+        result = CliRunner().invoke(app, command)
+        assert result.exit_code != 0
+        assert 'automatic analysis publication is disabled' in result.output
+
+
 def test_recover_analysis_job_marks_only_reviewed_job_failed(
     monkeypatch,
 ) -> None:

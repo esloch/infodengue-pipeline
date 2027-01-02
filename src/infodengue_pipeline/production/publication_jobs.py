@@ -2,6 +2,7 @@
 
 import re
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -347,4 +348,66 @@ class AnalysisPublicationJobs:
             row.started_at = datetime.now(timezone.utc)
             row.finished_at = None
             row.last_error = None
+            return True
+
+    def reconcile_interrupted(
+        self,
+        publication_id: UUID,
+        *,
+        expected_attempt: int,
+        execution_confirmed_stopped: bool,
+    ) -> bool:
+        """Fence an interrupted RUNNING attempt after operator verification."""
+        if not execution_confirmed_stopped:
+            return False
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(AnalysisPublicationJobRow)
+                .where(
+                    AnalysisPublicationJobRow.publication_id == publication_id
+                )
+                .with_for_update()
+            )
+            if (
+                row is None
+                or row.status is not AnalysisPublicationStatus.RUNNING
+                or row.attempts != expected_attempt
+            ):
+                return False
+            row.status = AnalysisPublicationStatus.RECONCILIATION_REQUIRED
+            row.last_error = (
+                'operator confirmed prior publication process stopped'
+            )
+            row.finished_at = datetime.now(timezone.utc)
+            return True
+
+    def bind_destinations(
+        self,
+        publication_id: UUID,
+        *,
+        expected_attempt: int,
+        destinations: Mapping[str, object],
+    ) -> bool:
+        """Pin destination identity on first execution and across retries."""
+        with self._sessions.begin() as session:
+            row = session.scalar(
+                select(AnalysisPublicationJobRow)
+                .where(
+                    AnalysisPublicationJobRow.publication_id == publication_id
+                )
+                .with_for_update()
+            )
+            if (
+                row is None
+                or row.status is not AnalysisPublicationStatus.RUNNING
+                or row.attempts != expected_attempt
+            ):
+                return False
+            recorded = row.evidence.get('destinations')
+            if recorded is not None:
+                return recorded == destinations
+            row.evidence = {
+                **row.evidence,
+                'destinations': dict(destinations),
+            }
             return True
