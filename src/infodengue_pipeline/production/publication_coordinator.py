@@ -16,7 +16,7 @@ from typing import Callable
 from uuid import UUID
 
 from sqlalchemy import create_engine, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from infodengue_pipeline.config import Settings
@@ -121,9 +121,11 @@ class PublicationCoordinator:
 
     @staticmethod
     def _runtime_database_identity(
-        runtime: Path, target: str
+        runtime: Path, target: str, service: str = 'web'
     ) -> tuple[str, ...]:
-        """Probe PostgreSQL from the selected Compose web service."""
+        """Probe PostgreSQL through a selected runtime Compose service."""
+        if service not in {'web', 'postgres'}:
+            raise ValueError('unsupported runtime database probe service')
         compose_files = [
             'containers/compose-base.yaml',
             f'containers/compose-{target}.yaml',
@@ -142,19 +144,39 @@ class PublicationCoordinator:
                 f'infodengue-{target}',
                 'exec',
                 '-T',
-                'web',
-                'python',
-                '-c',
-                'import json; from django.db import connection; '
-                'c = connection.cursor(); '
-                "c.execute('SELECT inet_server_addr()::text, "
-                'inet_server_port(), current_database(), '
-                '(SELECT oid::text FROM pg_database WHERE '
-                'datname=current_database()), '
-                "extract(epoch from pg_postmaster_start_time())::text'); "
-                'print(json.dumps(c.fetchone()))',
+                service,
             )
         )
+        query = (
+            'SELECT json_build_array(inet_server_addr()::text, '
+            'inet_server_port()::text, current_database(), '
+            '(SELECT oid::text FROM pg_database '
+            'WHERE datname=current_database()), '
+            'extract(epoch from pg_postmaster_start_time())::text)::text'
+        )
+        if service == 'web':
+            command.extend(
+                (
+                    'python',
+                    '-c',
+                    'import json; from django.db import connection; '
+                    'c = connection.cursor(); '
+                    f'c.execute({query!r}); '
+                    'print(c.fetchone()[0])',
+                )
+            )
+        else:
+            # Match refresh_runtime.sh's psql convention and Compose env.
+            command.extend(
+                (
+                    'sh',
+                    '-c',
+                    'exec psql -X -v ON_ERROR_STOP=1 -At '
+                    '-U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"',
+                    'sh',
+                    query,
+                )
+            )
         env = os.environ.copy()
         env['ENV'] = target
         try:
@@ -179,11 +201,12 @@ class PublicationCoordinator:
             ) from exc
         if not isinstance(identity, list) or len(identity) != 5:
             raise ValueError('selected runtime database identity is invalid')
-        if any(value is None for value in identity):
+        # inet_server_addr/port are legitimately NULL on Unix sockets.
+        if any(identity[index] is None for index in (2, 3, 4)):
             raise ValueError(
                 'selected runtime database identity is incomplete'
             )
-        return tuple(str(value) for value in identity)
+        return tuple('' if value is None else str(value) for value in identity)
 
     def _configuration(self) -> tuple[Path, Path, Path, str]:
         settings = self.settings
@@ -303,58 +326,73 @@ class PublicationCoordinator:
             settings.analysis_publication_database_url.get_secret_value()
         )
         read_url = make_url(settings.analysis_database_url.get_secret_value())
-        if not all(
-            (
-                publication_url.host,
-                publication_url.database,
-                publication_url.username,
-                publication_url.password,
-            )
+        for label, url in (
+            ('publication', publication_url),
+            ('read-only', read_url),
         ):
-            raise ValueError('publication database credentials are incomplete')
-        if (
-            publication_url.host != read_url.host
-            or (publication_url.port or 5432) != (read_url.port or 5432)
-            or publication_url.database != read_url.database
-        ):
-            raise ValueError(
-                'publication and read-only database targets differ'
+            if not all((url.host, url.database, url.username, url.password)):
+                raise ValueError(
+                    f'{label} database credentials are incomplete'
+                )
+
+        def database_identity(url: URL) -> tuple[str, ...]:
+            probe = create_engine(
+                url,
+                pool_pre_ping=True,
+                connect_args={
+                    'options': '-c default_transaction_read_only=on'
+                },
             )
-        probe = create_engine(
-            publication_url,
-            pool_pre_ping=True,
-            connect_args={'options': '-c default_transaction_read_only=on'},
-        )
-        try:
-            with probe.connect() as connection:
-                result = connection.execute(
-                    text(
-                        'SELECT inet_server_addr()::text, '
-                        'inet_server_port(), current_database(), '
-                        '(SELECT oid::text FROM pg_database '
-                        'WHERE datname=current_database()), '
-                        'extract(epoch from '
-                        'pg_postmaster_start_time())::text, '
-                        'current_user'
-                    )
-                ).one()
-                if result[2] != publication_url.database or result[5] != (
-                    publication_url.username
-                ):
+            try:
+                with probe.connect() as connection:
+                    result = connection.execute(
+                        text(
+                            'SELECT inet_server_addr()::text, '
+                            'inet_server_port()::text, current_database(), '
+                            '(SELECT oid::text FROM pg_database '
+                            'WHERE datname=current_database()), '
+                            'extract(epoch from '
+                            'pg_postmaster_start_time())::text, current_user'
+                        )
+                    ).one()
+                if result[2] != url.database or result[5] != url.username:
                     raise ValueError(
-                        'publication database identity did not '
-                        'match configuration'
+                        'database identity did not match configuration'
                     )
-                writer_identity = tuple(str(value) for value in result[:5])
-        finally:
-            probe.dispose()
-        if any(value == 'None' for value in writer_identity):
-            raise ValueError('publication database identity is incomplete')
-        runtime_identity = self._runtime_database_identity(runtime, target)
-        if runtime_identity != writer_identity:
+                if any(result[index] is None for index in (2, 3, 4)):
+                    raise ValueError('database identity is incomplete')
+                return tuple(
+                    '' if value is None else str(value) for value in result[:5]
+                )
+            finally:
+                probe.dispose()
+
+        try:
+            writer_identity = database_identity(publication_url)
+            reader_identity = database_identity(read_url)
+            # Addresses and ports describe a connection path, not the server
+            # itself; a Compose-local socket may legitimately return NULL.
+            if reader_identity[2:] != writer_identity[2:]:
+                raise ValueError(
+                    'read-only connection does not use '
+                    'the publication database'
+                )
+            for service in ('web', 'postgres'):
+                runtime_identity = self._runtime_database_identity(
+                    runtime, target, service
+                )
+                if runtime_identity[2:] != writer_identity[2:]:
+                    raise ValueError(
+                        f'runtime {service} service does not use '
+                        'the publication database'
+                    )
+        except ValueError:
+            raise
+        except Exception:
+            # SQLAlchemy errors can include connection URLs and credentials.
             raise ValueError(
-                'configured runtime does not use the publication database'
-            )
+                'publication database identity is unavailable'
+            ) from None
         if not archive.exists():
             archive.mkdir(parents=True, mode=0o750)
         if not archive.is_dir():

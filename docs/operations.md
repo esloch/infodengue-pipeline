@@ -125,9 +125,12 @@ target. The target is
 selected independently from the pipeline profile because a pipeline on the
 staging host can publish to a different authorized runtime. Existing analysis
 image, output root, initial week, and maximum authorized week settings are
-also required. A read-only probe checks both scientific URLs, then queries the
-selected Compose `web` service and compares PostgreSQL server address, port,
-database name and OID, and server start time before a job can be claimed.
+also required. Read-only probes check the writer and scientific reader, then
+query both the selected Compose `web` service and its `postgres` service using
+the same Compose files, project name, and environment as `refresh_runtime.sh`.
+The preflight compares database name and OID plus PostgreSQL postmaster start
+time across all four connections before a job can be claimed. Connection
+addresses are ignored because a local socket may report a null address.
 
 Put these values in a protected host-only environment file. Set
 `INFODENGUE_PIPELINE_ANALYSIS_PUBLICATION_ENABLED=true` only for an explicitly

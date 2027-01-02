@@ -1,6 +1,7 @@
 """Filesystem and configuration contracts for the publication coordinator."""
 
 import fcntl
+import json
 import stat
 import subprocess
 import sys
@@ -126,7 +127,7 @@ def configured_settings(tmp_path, **overrides):
             {
                 'analysis_database_url': 'postgresql://reader:secret@other.test/science_test'
             },
-            'targets differ',
+            'identity',
         ),
     ],
 )
@@ -222,11 +223,24 @@ def test_missing_conda_runtime_fails_before_database_probe(
         PublicationCoordinator(None, settings)._configuration()  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize('runtime_result', ['different', 'unavailable'])
+@pytest.mark.parametrize(
+    ('runtime_result', 'bad_service'),
+    [
+        ('matching', None),
+        ('matching-socket', None),
+        ('reader-different', None),
+        ('missing', None),
+        ('different', 'web'),
+        ('different', 'postgres'),
+        ('unavailable', 'web'),
+        ('unavailable', 'postgres'),
+        ('invalid', 'web'),
+    ],
+)
 def test_runtime_database_identity_must_match_writer(
-    tmp_path, monkeypatch, runtime_result
+    tmp_path, monkeypatch, runtime_result, bad_service
 ):
-    """The selected Compose web service must reach the same PG cluster."""
+    """All configured and runtime paths must identify one PG database."""
     settings = configured_settings(
         tmp_path,
         environment='prod',
@@ -234,11 +248,10 @@ def test_runtime_database_identity_must_match_writer(
     )
     identity = (
         '10.1.0.4',
-        5432,
+        '5432',
         'science_test',
         '17000',
-        '2027-01-02 00:00:00+00',
-        'publisher',
+        '1798848000.0',
     )
 
     class Probe:
@@ -252,11 +265,27 @@ def test_runtime_database_identity_must_match_writer(
             return self
 
         def one(self):
-            return identity
+            current = list(identity)
+            if runtime_result == 'matching-socket':
+                current[:2] = [None, None]
+            if (
+                runtime_result == 'reader-different'
+                and self.username == 'reader'
+            ):
+                current[3] = '17001'
+            if runtime_result == 'missing' and self.username == 'reader':
+                current[3] = None
+            return (*current, self.username)
+
+        def __init__(self, username):
+            self.username = username
 
     class Engine:
+        def __init__(self, url):
+            self.username = url.username
+
         def connect(self):
-            return Probe()
+            return Probe(self.username)
 
         def dispose(self):
             pass
@@ -264,7 +293,7 @@ def test_runtime_database_identity_must_match_writer(
     monkeypatch.setattr(
         publication_coordinator,
         'create_engine',
-        lambda *_args, **_kwargs: Engine(),
+        lambda url, **_kwargs: Engine(publication_coordinator.make_url(url)),
     )
     seen_commands = []
 
@@ -273,10 +302,22 @@ def test_runtime_database_identity_must_match_writer(
         if 'rev-parse' in command:
             stdout = '78114fbd497e3b447c942590361a860ea5fa241f\n'
         elif 'compose' in command:
-            if runtime_result == 'unavailable':
+            service = command[command.index('exec') + 2]
+            if runtime_result == 'unavailable' and service == bad_service:
                 raise subprocess.CalledProcessError(1, command)
-            stdout = '["10.1.0.5", 5432, "science_test", "17000", '
-            stdout += '"2027-01-02 00:00:00+00"]\n'
+            if runtime_result == 'invalid' and service == bad_service:
+                stdout = '["science_test"]\n'
+                return CompletedProcess(
+                    args=command, returncode=0, stdout=stdout, stderr=''
+                )
+            runtime_identity = list(identity)
+            if runtime_result == 'matching-socket':
+                runtime_identity[:2] = [None, None]
+            elif runtime_result == 'matching':
+                runtime_identity[:2] = ['10.1.0.99', '5433']
+            if runtime_result == 'different' and service == bad_service:
+                runtime_identity[3] = '17001'
+            stdout = json.dumps(runtime_identity) + '\n'
         else:
             stdout = '/env/alertadengueanalise\n'
         return CompletedProcess(
@@ -284,20 +325,47 @@ def test_runtime_database_identity_must_match_writer(
         )
 
     monkeypatch.setattr(publication_coordinator.subprocess, 'run', fake_run)
-    expected_error = (
-        'publication database'
-        if runtime_result == 'different'
-        else 'identity is unavailable'
-    )
-    with pytest.raises(ValueError, match=expected_error) as error:
-        PublicationCoordinator(None, settings)._configuration()  # type: ignore[arg-type]
-    assert 'secret' not in str(error.value)
-    compose = next(
+    coordinator = PublicationCoordinator(None, settings)  # type: ignore[arg-type]
+    if runtime_result in ('matching', 'matching-socket'):
+        _, _, _, target = coordinator._configuration()
+        assert target == 'staging'
+    else:
+        expected_error = {
+            'different': 'does not use',
+            'reader-different': 'read-only connection',
+            'missing': 'identity is incomplete',
+            'unavailable': 'unavailable',
+            'invalid': 'identity is invalid',
+        }[runtime_result]
+        session_calls = []
+        runner_calls = []
+
+        def unexpected_session():
+            session_calls.append(True)
+            raise AssertionError('preflight must reject before DB session use')
+
+        coordinator = PublicationCoordinator(
+            unexpected_session,  # type: ignore[arg-type]
+            settings,
+            runner=lambda *_args: runner_calls.append(True),
+        )
+        with pytest.raises(ValueError, match=expected_error) as error:
+            coordinator.run_one()
+        assert 'secret' not in str(error.value)
+        assert not session_calls
+        assert not runner_calls
+    compose_commands = [
         command for command in seen_commands if 'compose' in command
-    )
-    assert '--project-name' in compose
-    assert 'infodengue-staging' in compose
-    assert 'containers/compose-staging.yaml' in compose
+    ]
+    if runtime_result not in ('reader-different', 'missing'):
+        compose = next(
+            command for command in compose_commands if 'web' in command
+        )
+        assert '--project-name' in compose
+        assert 'infodengue-staging' in compose
+        assert 'containers/compose-staging.yaml' in compose
+        assert '--env-file' in compose and '.envs/.env' in compose
+        assert len(compose_commands) >= 1
 
 
 def test_publication_requires_explicit_pipeline_database_url(tmp_path):
@@ -642,6 +710,9 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
         analysis.image = settings.analysis_image
 
     class Probe:
+        def __init__(self, username):
+            self.username = username
+
         def __enter__(self):
             return self
 
@@ -654,16 +725,19 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
         def one(self):
             return (
                 '10.1.0.4',
-                5432,
+                '5432',
                 'science_test',
                 '17000',
-                '2027-01-02 00:00:00+00',
-                'publisher',
+                '1798848000.0',
+                self.username,
             )
 
     class Engine:
+        def __init__(self, url):
+            self.username = url.username
+
         def connect(self):
-            return Probe()
+            return Probe(self.username)
 
         def dispose(self):
             pass
@@ -671,15 +745,25 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
     monkeypatch.setattr(
         publication_coordinator,
         'create_engine',
-        lambda *_args, **_kwargs: Engine(),
+        lambda url, **_kwargs: Engine(publication_coordinator.make_url(url)),
     )
 
     def fake_subprocess_run(command, **_kwargs):
         if 'rev-parse' in command:
             stdout = '78114fbd497e3b447c942590361a860ea5fa241f\n'
         elif 'compose' in command:
-            stdout = '["10.1.0.4", 5432, "science_test", "17000", '
-            stdout += '"2027-01-02 00:00:00+00"]\n'
+            stdout = (
+                json.dumps(
+                    [
+                        '10.1.0.4',
+                        '5432',
+                        'science_test',
+                        '17000',
+                        '1798848000.0',
+                    ]
+                )
+                + '\n'
+            )
         else:
             stdout = '/env/alertadengueanalise\n'
         return CompletedProcess(
