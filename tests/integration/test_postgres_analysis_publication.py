@@ -1,6 +1,8 @@
 """PostgreSQL locking and uniqueness for automatic publication claims."""
 
+import json
 import os
+import subprocess
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -31,7 +33,10 @@ from infodengue_pipeline.models import (
     Readiness,
     WorkflowStatus,
 )
-from infodengue_pipeline.production import confirm_publication
+from infodengue_pipeline.production import (
+    confirm_publication,
+    publication_coordinator,
+)
 from infodengue_pipeline.production.confirm_publication import (
     artifact_hashes,
     map_artifact_hashes,
@@ -463,6 +468,93 @@ def test_postgres_concurrent_claims_persist_one_publication_row(
                 )
             )
         engine.dispose()
+
+
+def test_database_identity_preflight_probes_real_writer_and_reader(
+    tmp_path, monkeypatch
+):
+    """Use real PG connections while substituting only Compose execution."""
+    database_url = os.environ.get('INFODENGUE_PIPELINE_TEST_POSTGRES_URL')
+    pinned_root = os.environ.get('INFODENGUE_PIPELINE_PINNED_ANALYSIS_ROOT')
+    if not database_url or not pinned_root:
+        pytest.skip('disposable PostgreSQL and pinned checkout are required')
+    database = make_url(database_url).database
+    if not database or 'test' not in database:
+        pytest.fail('identity preflight requires a disposable test DB')
+
+    runtime = tmp_path / 'runtime'
+    (runtime / 'scripts').mkdir(parents=True)
+    (runtime / 'scripts' / 'refresh_runtime.sh').write_text('#!/bin/sh\n')
+    (runtime / '.envs').mkdir()
+    (runtime / '.envs' / '.env').write_text('ENV=dev\n')
+    (runtime / '.makim.yaml').write_text('groups: {}\n')
+    (runtime / 'AlertaDengue' / 'static' / 'img').mkdir(parents=True)
+    output = tmp_path / 'output'
+    output.mkdir()
+    settings = Settings(
+        _env_file=None,
+        environment='prod',
+        database_url=database_url,
+        analysis_publication_enabled=True,
+        analysis_publication_runtime='alertadengueanalise',
+        analysis_publication_conda_executable=Path('/usr/bin/true'),
+        analysis_publication_database_url=database_url,
+        analysis_database_url=database_url,
+        analysis_publication_archive_root=tmp_path / 'archive',
+        analysis_publication_runtime_root=runtime,
+        analysis_publication_science_root=Path(pinned_root).resolve(),
+        analysis_publication_target='staging',
+        analysis_image=f'analysis:test@sha256:{"b" * 64}',
+        analysis_initial_epiweek=202645,
+        analysis_max_epiweek=202645,
+        analysis_output_root=output,
+    )
+
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            identity = list(
+                connection.execute(
+                    text(
+                        'SELECT inet_server_addr()::text, '
+                        'inet_server_port()::text, current_database(), '
+                        '(SELECT oid::text FROM pg_database '
+                        'WHERE datname=current_database()), '
+                        'extract(epoch from '
+                        'pg_postmaster_start_time())::text'
+                    )
+                ).one()
+            )
+    finally:
+        engine.dispose()
+
+    compose_commands = []
+
+    def fake_run(command, **_kwargs):
+        if 'rev-parse' in command:
+            stdout = '78114fbd497e3b447c942590361a860ea5fa241f\n'
+        elif 'compose' in command:
+            compose_commands.append(command)
+            stdout = json.dumps(identity) + '\n'
+        else:
+            stdout = '/env/alertadengueanalise\n'
+        return subprocess.CompletedProcess(
+            args=command, returncode=0, stdout=stdout, stderr=''
+        )
+
+    monkeypatch.setattr(publication_coordinator.subprocess, 'run', fake_run)
+    coordinator = PublicationCoordinator(None, settings)  # type: ignore[arg-type]
+    _, _, _, target = coordinator._configuration()
+    assert target == 'staging'
+    assert [
+        command[command.index('exec') + 2] for command in compose_commands
+    ] == [
+        'web',
+        'postgres',
+    ]
+    for command in compose_commands:
+        assert 'infodengue-staging' in command
+        assert 'containers/compose-staging.yaml' in command
 
 
 def test_postgres_coordinator_lock_order_and_end_to_end_publication(tmp_path):
