@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
+import json
 import os
 import shutil
-import stat
 import subprocess  # nosec B404
 import tarfile
-import tempfile
 
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -32,14 +30,24 @@ from infodengue_pipeline.db.models import (
 from infodengue_pipeline.db.repositories import SqlWorkflowRepository
 from infodengue_pipeline.models import (
     AnalysisJobStatus,
+    Coverage,
     Epiweek,
     WorkflowStatus,
 )
 from infodengue_pipeline.production.confirm_publication import (
     confirm_automatic,
+    expected_map_names,
+    generated_map_directory,
+    runtime_map_directory,
     sha256_file,
     source_artifact_hashes,
     validate_persisted_week,
+)
+from infodengue_pipeline.production.publication_artifacts import (
+    archive_rdata,
+    map_files,
+    publish_maps,
+    scientific_environment,
 )
 from infodengue_pipeline.production.publication_jobs import (
     AnalysisPublicationJobs,
@@ -102,6 +110,81 @@ class PublicationCoordinator:
         self.settings = settings
         self.runner = runner
 
+    @staticmethod
+    def _map_root(
+        output: Path, publication_id: UUID, generating_attempt: int
+    ) -> Path:
+        """Resolve isolated maps from their original generation attempt."""
+        return generated_map_directory(
+            output, publication_id, generating_attempt
+        )
+
+    @staticmethod
+    def _runtime_database_identity(
+        runtime: Path, target: str
+    ) -> tuple[str, ...]:
+        """Probe PostgreSQL from the selected Compose web service."""
+        compose_files = [
+            'containers/compose-base.yaml',
+            f'containers/compose-{target}.yaml',
+        ]
+        if target != 'dev':
+            compose_files.append('containers/compose-minio.yaml')
+        compose_files.append('containers/compose-pgbackrest.yaml')
+        if target == 'dev':
+            compose_files.append('containers/compose-nextjs.yaml')
+        command = ['docker', 'compose', '--env-file', '.envs/.env']
+        for compose_file in compose_files:
+            command.extend(('--file', compose_file))
+        command.extend(
+            (
+                '--project-name',
+                f'infodengue-{target}',
+                'exec',
+                '-T',
+                'web',
+                'python',
+                '-c',
+                'import json; from django.db import connection; '
+                'c = connection.cursor(); '
+                "c.execute('SELECT inet_server_addr()::text, "
+                'inet_server_port(), current_database(), '
+                '(SELECT oid::text FROM pg_database WHERE '
+                'datname=current_database()), '
+                "extract(epoch from pg_postmaster_start_time())::text'); "
+                'print(json.dumps(c.fetchone()))',
+            )
+        )
+        env = os.environ.copy()
+        env['ENV'] = target
+        try:
+            result = subprocess.run(
+                command,
+                cwd=runtime,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            )  # nosec B603
+            identity = json.loads(result.stdout.strip().splitlines()[-1])
+        except (
+            OSError,
+            ValueError,
+            IndexError,
+            subprocess.SubprocessError,
+        ) as exc:
+            raise ValueError(
+                'selected runtime database identity is unavailable'
+            ) from exc
+        if not isinstance(identity, list) or len(identity) != 5:
+            raise ValueError('selected runtime database identity is invalid')
+        if any(value is None for value in identity):
+            raise ValueError(
+                'selected runtime database identity is incomplete'
+            )
+        return tuple(str(value) for value in identity)
+
     def _configuration(self) -> tuple[Path, Path, Path, str]:
         settings = self.settings
         if not settings.analysis_publication_enabled:
@@ -122,12 +205,13 @@ class PublicationCoordinator:
             raise ValueError(
                 'automatic publication configuration is incomplete'
             )
+        if 'database_url' not in settings.model_fields_set:
+            raise ValueError(
+                'pipeline database URL must be explicitly configured'
+            )
         if not valid_analysis_image(settings.analysis_image):
             raise ValueError('scientific image must be pinned by digest')
-        if settings.analysis_publication_target != settings.environment:
-            raise ValueError(
-                'publication database/runtime environment mismatch'
-            )
+        target = settings.analysis_publication_target
         root = settings.analysis_output_root
         archive = settings.analysis_publication_archive_root
         runtime = settings.analysis_publication_runtime_root
@@ -158,16 +242,25 @@ class PublicationCoordinator:
             raise ValueError('configured scientific checkout is invalid')
         if not conda.is_file() or not os.access(conda, os.X_OK):
             raise ValueError('configured Conda executable is unavailable')
-        map_destination = runtime / 'static' / 'img' / 'incidence_maps'
+        map_destination = runtime_map_directory(runtime)
         if any(
             path.is_symlink()
             for path in (
-                runtime / 'static',
-                runtime / 'static' / 'img',
+                runtime / 'AlertaDengue',
+                runtime / 'AlertaDengue' / 'static',
+                runtime / 'AlertaDengue' / 'static' / 'img',
                 map_destination,
             )
         ):
             raise ValueError('runtime map destination must not use symlinks')
+        if not (runtime / 'AlertaDengue' / 'static' / 'img').is_dir():
+            raise ValueError('runtime static map directory is unavailable')
+        for name in expected_map_names():
+            path = map_destination / name
+            if path.is_symlink() or path.parent.is_symlink():
+                raise ValueError(
+                    'runtime map destination must not use symlinks'
+                )
         git_binary = shutil.which('git')
         if git_binary is None:
             raise ValueError('git executable is unavailable')
@@ -235,18 +328,33 @@ class PublicationCoordinator:
         try:
             with probe.connect() as connection:
                 result = connection.execute(
-                    text('SELECT current_database(), current_user')
+                    text(
+                        'SELECT inet_server_addr()::text, '
+                        'inet_server_port(), current_database(), '
+                        '(SELECT oid::text FROM pg_database '
+                        'WHERE datname=current_database()), '
+                        'extract(epoch from '
+                        'pg_postmaster_start_time())::text, '
+                        'current_user'
+                    )
                 ).one()
-                if (
-                    result[0] != publication_url.database
-                    or result[1] != publication_url.username
+                if result[2] != publication_url.database or result[5] != (
+                    publication_url.username
                 ):
                     raise ValueError(
                         'publication database identity did not '
                         'match configuration'
                     )
+                writer_identity = tuple(str(value) for value in result[:5])
         finally:
             probe.dispose()
+        if any(value == 'None' for value in writer_identity):
+            raise ValueError('publication database identity is incomplete')
+        runtime_identity = self._runtime_database_identity(runtime, target)
+        if runtime_identity != writer_identity:
+            raise ValueError(
+                'configured runtime does not use the publication database'
+            )
         if not archive.exists():
             archive.mkdir(parents=True, mode=0o750)
         if not archive.is_dir():
@@ -259,7 +367,11 @@ class PublicationCoordinator:
         )
 
     def _identity(
-        self, publication_id: UUID
+        self,
+        publication_id: UUID,
+        *,
+        expected_attempt: int,
+        expected_stage: AnalysisPublicationStage,
     ) -> tuple[
         AnalysisPublicationJobRow, AnalysisJobRow, Path, dict[str, str]
     ]:
@@ -269,28 +381,51 @@ class PublicationCoordinator:
         if initial_week is None or max_week is None or expected_image is None:
             raise ValueError('publication authorization is incomplete')
         with self.sessions() as session:
-            publication = session.get(
+            publication_hint = session.get(
                 AnalysisPublicationJobRow, publication_id
             )
-            if publication is None:
+            if publication_hint is None:
                 raise ValueError('publication job does not exist')
-            analysis = session.scalar(
-                select(AnalysisJobRow).where(
-                    AnalysisJobRow.job_id == publication.analysis_job_id
-                )
+            analysis_hint = session.get(
+                AnalysisJobRow, publication_hint.analysis_job_id
             )
-            if analysis is None:
+            if analysis_hint is None:
                 raise ValueError('analysis job does not exist')
-            workflow = session.get(WorkflowRow, analysis.workflow_id)
-            if workflow is None:
+            workflow_hint = session.get(WorkflowRow, analysis_hint.workflow_id)
+            if workflow_hint is None:
                 raise ValueError('publication workflow does not exist')
             repository = SqlWorkflowRepository(session)
-            readiness = repository.get_for_update(
-                workflow.coverage, Epiweek.parse(publication.epiweek)
-            )
             cursor = repository.last_persisted_analysis_week(
-                workflow.coverage,
-                Epiweek.parse(initial_week),
+                workflow_hint.coverage, Epiweek.parse(initial_week)
+            )
+            workflow_snapshot = repository.get_for_update(
+                workflow_hint.coverage,
+                Epiweek.parse(publication_hint.epiweek),
+            )
+            workflow = session.scalar(
+                select(WorkflowRow)
+                .where(WorkflowRow.workflow_id == analysis_hint.workflow_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            analysis = session.scalar(
+                select(AnalysisJobRow)
+                .where(AnalysisJobRow.job_id == analysis_hint.job_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            publication = session.scalar(
+                select(AnalysisPublicationJobRow)
+                .where(
+                    AnalysisPublicationJobRow.publication_id == publication_id
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            readiness = (
+                workflow_snapshot.readiness
+                if workflow_snapshot is not None
+                else None
             )
             next_week = (
                 cursor.next()
@@ -298,25 +433,31 @@ class PublicationCoordinator:
                 else Epiweek.parse(initial_week)
             )
             if (
-                publication.status is not AnalysisPublicationStatus.RUNNING
+                publication is None
+                or analysis is None
+                or workflow is None
+                or publication.attempts != expected_attempt
+                or publication.current_stage is not expected_stage
+                or publication.status is not AnalysisPublicationStatus.RUNNING
                 or publication.analysis_job_id != analysis.job_id
                 or publication.analysis_attempt != analysis.attempts
                 or analysis.status is not AnalysisJobStatus.SUCCEEDED
                 or analysis.load
                 or analysis.input_fingerprint != publication.input_fingerprint
                 or workflow.status is not WorkflowStatus.SUCCEEDED
+                or workflow.coverage is not Coverage.BR
                 or workflow.queued_fingerprint != publication.input_fingerprint
+                or workflow_snapshot is None
+                or workflow_snapshot.workflow_id != workflow.workflow_id
                 or readiness is None
-                or not readiness.readiness.ready
-                or readiness.readiness.input_fingerprint
-                != publication.input_fingerprint
+                or not readiness.ready
+                or readiness.input_fingerprint != publication.input_fingerprint
                 or next_week != Epiweek.parse(publication.epiweek)
                 or publication.epiweek > max_week
             ):
                 raise ValueError(
                     'publication identity or authorization changed'
                 )
-            snapshot = (publication, analysis)
         root = self.settings.analysis_output_root.resolve(strict=True)
         output = Path(analysis.output_dir)
         hashes = source_artifact_hashes(
@@ -328,7 +469,7 @@ class PublicationCoordinator:
             )
         if analysis.image != expected_image:
             raise ValueError('analysis job image does not match pinned image')
-        return snapshot[0], snapshot[1], output, hashes
+        return publication, analysis, output, hashes
 
     def _complete(
         self,
@@ -349,225 +490,18 @@ class PublicationCoordinator:
     def _archive(
         self, source: Path, archive_root: Path, week: str
     ) -> dict[str, object]:
-        state_dir = source / 'alertas' / week
-        expected = {
-            f'ale-{state}-{week}.RData'
-            for state in (
-                'AC',
-                'AL',
-                'AP',
-                'AM',
-                'BA',
-                'CE',
-                'DF',
-                'ES',
-                'GO',
-                'MA',
-                'MT',
-                'MS',
-                'MG',
-                'PA',
-                'PB',
-                'PR',
-                'PE',
-                'PI',
-                'RJ',
-                'RN',
-                'RS',
-                'RO',
-                'RR',
-                'SC',
-                'SP',
-                'SE',
-                'TO',
-            )
-        }
-        actual = {p.name for p in state_dir.iterdir() if p.is_file()}
-        if actual != expected:
-            raise ValueError(
-                'archive input must contain exactly 27 state RData files'
-            )
-        target = archive_root / f'alertas_{week}.tar.gz'
-        input_hashes = {
-            name: sha256_file(state_dir / name) for name in sorted(expected)
-        }
-        if target.is_symlink():
-            raise ValueError(
-                'existing historical archive must not be a symlink'
-            )
-        if target.exists():
-            with tarfile.open(target, 'r:gz') as archive:
-                members = archive.getmembers()
-                if {m.name for m in members} != {
-                    f'{week}/{name}' for name in expected
-                } or any(not member.isfile() for member in members):
-                    raise ValueError(
-                        'existing historical archive has conflicting contents'
-                    )
-                for member in members:
-                    stream = archive.extractfile(member)
-                    if stream is None:
-                        raise ValueError(
-                            'existing historical archive is invalid'
-                        )
-                    digest = hashlib.sha256(stream.read()).hexdigest()
-                    if digest != input_hashes[Path(member.name).name]:
-                        raise ValueError(
-                            'existing historical archive conflicts with '
-                            'source artifacts'
-                        )
-            return {
-                'path': str(target),
-                'sha256': sha256_file(target),
-                'reused': True,
-            }
-        fd, temporary = tempfile.mkstemp(
-            prefix=f'.alertas_{week}.', suffix='.tmp', dir=archive_root
-        )
-        os.fchmod(fd, 0o640)
-        os.close(fd)
-        temp_path = Path(temporary)
-        try:
-            with tarfile.open(temp_path, 'w:gz') as archive:
-                for name in sorted(expected):
-                    archive.add(
-                        state_dir / name,
-                        arcname=f'{week}/{name}',
-                        recursive=False,
-                    )
-            with tarfile.open(temp_path, 'r:gz') as archive:
-                if {m.name for m in archive.getmembers()} != {
-                    f'{week}/{n}' for n in expected
-                }:
-                    raise ValueError(
-                        'created archive failed member validation'
-                    )
-            os.replace(temp_path, target)
-            return {
-                'path': str(target),
-                'sha256': sha256_file(target),
-                'reused': False,
-            }
-        finally:
-            temp_path.unlink(missing_ok=True)
+        return archive_rdata(source, archive_root, week)
 
     def _map_files(self, directory: Path) -> dict[str, Path]:
-        expected = {
-            f'country/incidence_Nacional_{disease}.png'
-            for disease in ('dengue', 'chikungunya')
-        } | {
-            f'state/incidence_{uf}_{disease}.png'
-            for uf in (
-                'AC',
-                'AL',
-                'AP',
-                'AM',
-                'BA',
-                'CE',
-                'DF',
-                'ES',
-                'GO',
-                'MA',
-                'MT',
-                'MS',
-                'MG',
-                'PA',
-                'PB',
-                'PR',
-                'PE',
-                'PI',
-                'RJ',
-                'RN',
-                'RS',
-                'RO',
-                'RR',
-                'SC',
-                'SP',
-                'SE',
-                'TO',
-            )
-            for disease in ('dengue', 'chikungunya')
-        }
-        found = {
-            path.relative_to(directory).as_posix(): path
-            for path in directory.rglob('*.png')
-        }
-        if set(found) != expected or any(
-            path.is_symlink() or path.stat().st_size == 0
-            for path in found.values()
-        ):
-            raise ValueError(
-                'map output does not contain exactly 2 national '
-                'and 54 state maps'
-            )
-        return found
+        return map_files(directory)
 
     def _publish_maps(
         self, files: dict[str, Path], destination: Path
     ) -> dict[str, str]:
-        """Atomically replace validated maps and retain unrelated assets."""
-        destination.mkdir(parents=True, exist_ok=True)
-        expected = {name: sha256_file(path) for name, path in files.items()}
-        for name, source in files.items():
-            target_path = destination / name
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            descriptor, temporary = tempfile.mkstemp(
-                prefix=f'.{target_path.name}.',
-                suffix='.tmp',
-                dir=target_path.parent,
-            )
-            mode = (
-                stat.S_IMODE(target_path.stat().st_mode)
-                if target_path.exists()
-                else 0o644
-            )
-            os.fchmod(descriptor, mode)
-            os.close(descriptor)
-            temp_path = Path(temporary)
-            try:
-                shutil.copyfile(source, temp_path)
-                os.replace(temp_path, target_path)
-            finally:
-                temp_path.unlink(missing_ok=True)
-        actual = {name: sha256_file(destination / name) for name in expected}
-        if actual != expected:
-            raise ValueError('published map hashes differ from generated maps')
-        return actual
+        return publish_maps(files, destination)
 
     def _scientific_environment(self, output: Path) -> dict[str, str]:
-        """Set only the dedicated scientific database and attempt output."""
-        setting = self.settings.analysis_publication_database_url
-        conda = self.settings.analysis_publication_conda_executable
-        if setting is None or conda is None:
-            raise ValueError('publication runtime configuration is incomplete')
-        url = make_url(setting.get_secret_value())
-        if not url.host or not url.database or not url.username:
-            raise ValueError('publication database URL is incomplete')
-        env = os.environ.copy()
-        for key in (
-            'DB_HOST',
-            'DB_PORT',
-            'DB_NAME',
-            'DB_USER',
-            'DB_PASSWORD',
-            'PGHOST',
-            'PGDATABASE',
-            'PGUSER',
-            'PGPASSWORD',
-        ):
-            env.pop(key, None)
-        env.update(
-            {
-                'CONDA_EXE': str(conda),
-                'ALERTA_DB_HOST': url.host,
-                'ALERTA_DB_PORT': str(url.port or 5432),
-                'ALERTA_DB_NAME': url.database,
-                'ALERTA_DB_USER': url.username,
-                'ALERTA_DB_PASSWORD': url.password or '',
-                'ALERTA_OUT_DIR': str(output),
-            }
-        )
-        return env
+        return scientific_environment(self.settings, output)
 
     def _verify_completed_stages(
         self,
@@ -637,12 +571,8 @@ class PublicationCoordinator:
                 raise PublicationReconciliationRequired(
                     'completed map generation attempt is missing'
                 )
-            map_root = (
-                output
-                / 'publication'
-                / str(publication.publication_id)
-                / f'attempt-{generating_attempt}'
-                / 'incidence_maps'
+            map_root = self._map_root(
+                output, publication.publication_id, generating_attempt
             )
             try:
                 maps = self._map_files(map_root)
@@ -680,7 +610,7 @@ class PublicationCoordinator:
                 raise PublicationReconciliationRequired(
                     'published map names differ from generated map evidence'
                 )
-            destination = runtime / 'static' / 'img' / 'incidence_maps'
+            destination = runtime_map_directory(runtime)
             try:
                 if any((destination / name).is_symlink() for name in expected):
                     raise OSError('published map path is a symlink')
@@ -792,6 +722,7 @@ class PublicationCoordinator:
                 if publication is None:
                     raise ValueError('publication job disappeared')
                 attempt = publication.attempts
+                expected_stage = publication.current_stage
             try:
                 publication_url = make_url(
                     publication_database_url.get_secret_value()
@@ -821,7 +752,9 @@ class PublicationCoordinator:
                         'publication retry destination differs from original'
                     )
                 publication, analysis, output, hashes = self._identity(
-                    publication_id
+                    publication_id,
+                    expected_attempt=attempt,
+                    expected_stage=expected_stage,
                 )
                 self._verify_completed_stages(
                     publication,
@@ -859,7 +792,9 @@ class PublicationCoordinator:
                         ):
                             continue
                     publication, analysis, output, hashes = self._identity(
-                        publication_id
+                        publication_id,
+                        expected_attempt=attempt,
+                        expected_stage=stage,
                     )
                     if stage is AnalysisPublicationStage.LOAD_SQL:
                         env = self._scientific_environment(output)
@@ -885,12 +820,8 @@ class PublicationCoordinator:
                             jobs, publication_id, attempt, stage, evidence
                         )
                     elif stage is AnalysisPublicationStage.GENERATE_MAPS:
-                        map_root = (
-                            output
-                            / 'publication'
-                            / str(publication_id)
-                            / f'attempt-{attempt}'
-                            / 'incidence_maps'
+                        map_root = self._map_root(
+                            output, publication_id, attempt
                         )
                         if map_root.exists():
                             shutil.rmtree(map_root)
@@ -956,17 +887,35 @@ class PublicationCoordinator:
                             },
                         )
                     elif stage is AnalysisPublicationStage.PUBLISH_MAPS:
-                        map_root = (
-                            output
-                            / 'publication'
-                            / str(publication_id)
-                            / f'attempt-{attempt}'
-                            / 'incidence_maps'
+                        generation_evidence = publication.evidence.get(
+                            AnalysisPublicationStage.GENERATE_MAPS.value
+                        )
+                        if not isinstance(generation_evidence, dict):
+                            raise PublicationReconciliationRequired(
+                                'map generation evidence is missing'
+                            )
+                        generation_attempt = generation_evidence.get('attempt')
+                        if not isinstance(generation_attempt, int):
+                            raise PublicationReconciliationRequired(
+                                'map generation attempt is missing'
+                            )
+                        map_root = self._map_root(
+                            output, publication_id, generation_attempt
                         )
                         files = self._map_files(map_root)
-                        destination = (
-                            runtime / 'static' / 'img' / 'incidence_maps'
-                        )
+                        generated_hashes = {
+                            name: sha256_file(path)
+                            for name, path in files.items()
+                        }
+                        if (
+                            generation_evidence.get('sha256')
+                            != generated_hashes
+                        ):
+                            raise PublicationReconciliationRequired(
+                                'generated map hashes changed before '
+                                'publication'
+                            )
+                        destination = runtime_map_directory(runtime)
                         actual = self._publish_maps(files, destination)
                         self._complete(
                             jobs,
@@ -1002,7 +951,11 @@ class PublicationCoordinator:
                                 'target': target,
                             },
                         )
-                publication, analysis, _, _ = self._identity(publication_id)
+                publication, analysis, _, _ = self._identity(
+                    publication_id,
+                    expected_attempt=attempt,
+                    expected_stage=AnalysisPublicationStage.CONFIRM,
+                )
                 history_engine = create_engine(
                     read_database_url.get_secret_value(),
                     pool_pre_ping=True,

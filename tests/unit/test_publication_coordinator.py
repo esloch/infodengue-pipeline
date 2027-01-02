@@ -63,11 +63,15 @@ def configured_settings(tmp_path, **overrides):
     (runtime / '.envs').mkdir()
     (runtime / '.envs' / '.env').write_text('ENV=dev\n')
     (runtime / '.makim.yaml').write_text('groups: {}\n')
+    (runtime / 'AlertaDengue' / 'static' / 'img').mkdir(parents=True)
     science = tmp_path / 'science'
     (science / 'scripts').mkdir(parents=True)
     (science / 'scripts' / 'load_alertas.py').write_text('')
     values = {
         'environment': 'dev',
+        'database_url': (
+            'postgresql+psycopg://pipeline:pipeline@pipeline.test:5432/pipeline_test'
+        ),
         'analysis_publication_enabled': True,
         'analysis_publication_runtime': 'alertadengueanalise',
         'analysis_publication_conda_executable': Path('/usr/bin/true'),
@@ -96,7 +100,6 @@ def configured_settings(tmp_path, **overrides):
     ('overrides', 'message'),
     [
         ({'analysis_image': 'latest'}, 'pinned by digest'),
-        ({'analysis_publication_target': 'prod'}, 'environment mismatch'),
         (
             {'analysis_output_root': Path('/missing/publication-output')},
             'output root',
@@ -171,12 +174,11 @@ def test_runtime_destination_paths_are_checked_before_database_probe(
         settings.analysis_publication_archive_root = link
         expected = 'destinations must not be symlinks'
     elif bad_path == 'map-link':
-        (runtime / 'static' / 'img').mkdir(parents=True)
         linked = tmp_path / 'external-maps'
         linked.mkdir()
-        (runtime / 'static' / 'img' / 'incidence_maps').symlink_to(
-            linked, target_is_directory=True
-        )
+        (
+            runtime / 'AlertaDengue' / 'static' / 'img' / 'incidence_maps'
+        ).symlink_to(linked, target_is_directory=True)
         expected = 'map destination must not use symlinks'
     else:
         (runtime / '.envs' / '.env').unlink()
@@ -217,6 +219,92 @@ def test_missing_conda_runtime_fails_before_database_probe(
 
     monkeypatch.setattr(publication_coordinator.subprocess, 'run', fake_run)
     with pytest.raises(ValueError, match='scientific runtime is unavailable'):
+        PublicationCoordinator(None, settings)._configuration()  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize('runtime_result', ['different', 'unavailable'])
+def test_runtime_database_identity_must_match_writer(
+    tmp_path, monkeypatch, runtime_result
+):
+    """The selected Compose web service must reach the same PG cluster."""
+    settings = configured_settings(
+        tmp_path,
+        environment='prod',
+        analysis_publication_target='staging',
+    )
+    identity = (
+        '10.1.0.4',
+        5432,
+        'science_test',
+        '17000',
+        '2027-01-02 00:00:00+00',
+        'publisher',
+    )
+
+    class Probe:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute(self, *_args):
+            return self
+
+        def one(self):
+            return identity
+
+    class Engine:
+        def connect(self):
+            return Probe()
+
+        def dispose(self):
+            pass
+
+    monkeypatch.setattr(
+        publication_coordinator,
+        'create_engine',
+        lambda *_args, **_kwargs: Engine(),
+    )
+    seen_commands = []
+
+    def fake_run(command, **_kwargs):
+        seen_commands.append(command)
+        if 'rev-parse' in command:
+            stdout = '78114fbd497e3b447c942590361a860ea5fa241f\n'
+        elif 'compose' in command:
+            if runtime_result == 'unavailable':
+                raise subprocess.CalledProcessError(1, command)
+            stdout = '["10.1.0.5", 5432, "science_test", "17000", '
+            stdout += '"2027-01-02 00:00:00+00"]\n'
+        else:
+            stdout = '/env/alertadengueanalise\n'
+        return CompletedProcess(
+            args=command, returncode=0, stdout=stdout, stderr=''
+        )
+
+    monkeypatch.setattr(publication_coordinator.subprocess, 'run', fake_run)
+    expected_error = (
+        'publication database'
+        if runtime_result == 'different'
+        else 'identity is unavailable'
+    )
+    with pytest.raises(ValueError, match=expected_error) as error:
+        PublicationCoordinator(None, settings)._configuration()  # type: ignore[arg-type]
+    assert 'secret' not in str(error.value)
+    compose = next(
+        command for command in seen_commands if 'compose' in command
+    )
+    assert '--project-name' in compose
+    assert 'infodengue-staging' in compose
+    assert 'containers/compose-staging.yaml' in compose
+
+
+def test_publication_requires_explicit_pipeline_database_url(tmp_path):
+    """The default development database cannot authorize publication."""
+    settings = configured_settings(tmp_path)
+    settings.__pydantic_fields_set__.discard('database_url')
+    with pytest.raises(ValueError, match='pipeline database URL'):
         PublicationCoordinator(None, settings)._configuration()  # type: ignore[arg-type]
 
 
@@ -381,11 +469,16 @@ def test_archive_is_real_validated_and_idempotently_reused(tmp_path):
     with tarfile.open(
         archive_root / 'alertas_202645.tar.gz', 'r:gz'
     ) as archive:
-        assert len(archive.getmembers()) == 27
-        assert all(
-            member.name.startswith('202645/')
+        assert len(archive.getmembers()) == 28
+        assert any(
+            member.isdir() and member.name in ('202645', '202645/')
             for member in archive.getmembers()
         )
+        assert {
+            Path(member.name).name
+            for member in archive.getmembers()
+            if member.isfile()
+        } == {f'ale-{state}-202645.RData' for state in STATES}
     second = coordinator._archive(output, archive_root, '202645')
     assert first['sha256'] == second['sha256']
     assert second['reused'] is True
@@ -409,6 +502,31 @@ def test_conflicting_archive_is_rejected_without_replacement(tmp_path):
     assert target.read_bytes() == before
 
 
+def test_concurrent_archive_creation_cannot_replace_conflicting_target(
+    tmp_path, monkeypatch
+):
+    """The atomic no-overwrite publication rejects a racing archive."""
+    output = tmp_path / 'output'
+    state_dir = output / 'alertas' / '202645'
+    state_dir.mkdir(parents=True)
+    for state in STATES:
+        (state_dir / f'ale-{state}-202645.RData').write_bytes(state.encode())
+    archive_root = tmp_path / 'archive'
+    archive_root.mkdir()
+    target = archive_root / 'alertas_202645.tar.gz'
+
+    def race(_source, destination):
+        destination.write_bytes(b'concurrent conflicting archive')
+        raise FileExistsError(destination)
+
+    monkeypatch.setattr(publication_coordinator.os, 'link', race)
+    with pytest.raises(tarfile.ReadError):
+        PublicationCoordinator(None, Settings(_env_file=None))._archive(
+            output, archive_root, '202645'
+        )  # type: ignore[arg-type]
+    assert target.read_bytes() == b'concurrent conflicting archive'
+
+
 def test_map_validation_checks_expected_names_contents_and_hashes(tmp_path):
     """Map generation validation checks two national and 54 state PNGs."""
     root = tmp_path / 'maps'
@@ -426,7 +544,7 @@ def test_map_validation_checks_expected_names_contents_and_hashes(tmp_path):
     assert len(maps) == 56
     assert all(path.stat().st_size for path in maps.values())
     (root / 'state' / 'incidence_AC_dengue.png').write_bytes(b'')
-    with pytest.raises(ValueError, match='exactly 2 national and 54 state'):
+    with pytest.raises(ValueError, match='unsafe or empty'):
         PublicationCoordinator(None, Settings(_env_file=None))._map_files(root)  # type: ignore[arg-type]
 
 
@@ -441,7 +559,9 @@ def test_map_publication_layout_keeps_unrelated_files(tmp_path):
             path = root / 'state' / f'incidence_{state}_{disease}.png'
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(f'{state}-{disease}'.encode())
-    destination = tmp_path / 'static' / 'img' / 'incidence_maps'
+    destination = (
+        tmp_path / 'AlertaDengue' / 'static' / 'img' / 'incidence_maps'
+    )
     unrelated = destination / 'incidence_AC_zika.png'
     unrelated.parent.mkdir(parents=True)
     unrelated.write_bytes(b'keep')
@@ -467,7 +587,9 @@ def test_map_publication_layout_keeps_unrelated_files(tmp_path):
     )
 
 
-@pytest.mark.parametrize('failure', [None, 'maps', 'refresh'])
+@pytest.mark.parametrize(
+    'failure', [None, 'sql', 'maps', 'publish_maps', 'refresh']
+)
 def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
     sessions,
     work_factory,
@@ -486,12 +608,16 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
     (runtime / '.envs').mkdir()
     (runtime / '.envs' / '.env').write_text('ENV=dev\n')
     (runtime / '.makim.yaml').write_text('groups: {}\n')
+    (runtime / 'AlertaDengue' / 'static' / 'img').mkdir(parents=True)
     science = tmp_path / 'science'
     (science / 'scripts').mkdir(parents=True)
     (science / 'scripts' / 'load_alertas.py').write_text('')
     settings = Settings(
         _env_file=None,
         environment='dev',
+        database_url=(
+            'postgresql+psycopg://pipeline:pipeline@pipeline.test:5432/pipeline_test'
+        ),
         analysis_publication_enabled=True,
         analysis_publication_runtime='alertadengueanalise',
         analysis_publication_conda_executable=Path('/usr/bin/true'),
@@ -526,7 +652,14 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
             return self
 
         def one(self):
-            return ('science_test', 'publisher')
+            return (
+                '10.1.0.4',
+                5432,
+                'science_test',
+                '17000',
+                '2027-01-02 00:00:00+00',
+                'publisher',
+            )
 
     class Engine:
         def connect(self):
@@ -540,14 +673,21 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
         'create_engine',
         lambda *_args, **_kwargs: Engine(),
     )
+
+    def fake_subprocess_run(command, **_kwargs):
+        if 'rev-parse' in command:
+            stdout = '78114fbd497e3b447c942590361a860ea5fa241f\n'
+        elif 'compose' in command:
+            stdout = '["10.1.0.4", 5432, "science_test", "17000", '
+            stdout += '"2027-01-02 00:00:00+00"]\n'
+        else:
+            stdout = '/env/alertadengueanalise\n'
+        return CompletedProcess(
+            args=command, returncode=0, stdout=stdout, stderr=''
+        )
+
     monkeypatch.setattr(
-        publication_coordinator.subprocess,
-        'run',
-        lambda *_args, **_kwargs: CompletedProcess(
-            args=['git'],
-            returncode=0,
-            stdout='78114fbd497e3b447c942590361a860ea5fa241f\n',
-        ),
+        publication_coordinator.subprocess, 'run', fake_subprocess_run
     )
     confirmed = []
     monkeypatch.setattr(
@@ -571,6 +711,13 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
             assert env['CONDA_EXE'] == '/usr/bin/true'
             assert 'DB_HOST' not in env
             assert 'PGHOST' not in env
+        if (
+            command[1] == 'pipeline.load-alertas'
+            and failure == 'sql'
+            and not failure_injected
+        ):
+            failure_injected = True
+            raise RuntimeError('SQL load failed')
         if (
             command[1] == 'pipeline.maps-state'
             and failure == 'maps'
@@ -601,12 +748,24 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
                         ).write_bytes(b'state')
 
     coordinator = PublicationCoordinator(sessions, settings, runner=runner)
+    publish_calls = 0
+    original_publish = coordinator._publish_maps
+
+    def publish_once_then_resume(files, destination):
+        nonlocal publish_calls
+        publish_calls += 1
+        if failure == 'publish_maps' and publish_calls == 1:
+            raise RuntimeError('map publication failed')
+        return original_publish(files, destination)
+
+    monkeypatch.setattr(coordinator, '_publish_maps', publish_once_then_resume)
     if failure:
-        expected_error = (
-            'map command failed'
-            if failure == 'maps'
-            else 'runtime refresh failed'
-        )
+        expected_error = {
+            'sql': 'SQL load failed',
+            'maps': 'map command failed',
+            'publish_maps': 'map publication failed',
+            'refresh': 'runtime refresh failed',
+        }[failure]
         with pytest.raises(RuntimeError, match=expected_error):
             coordinator.run_one()
     else:
@@ -646,9 +805,16 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
             )
             assert rows[0].status is expected_status
             publication_id = rows[0].publication_id
+        if failure == 'sql':
+            with pytest.raises(ValueError, match='guarded publication retry'):
+                coordinator.run_one(
+                    retry_id=publication_id, expected_attempt=1
+                )
         retry_options = (
             {'reconciled': True, 'execution_confirmed_stopped': True}
-            if failure == 'refresh'
+            if failure in ('publish_maps', 'refresh')
+            else {'reconciled': True}
+            if failure == 'sql'
             else {}
         )
         assert (
@@ -665,6 +831,11 @@ def test_coordinator_runs_bounded_stages_and_blocks_confirmation_on_failure(
             assert row is not None
             assert row.attempts == 2
             assert row.current_stage is AnalysisPublicationStage.CONFIRM
+            if failure in ('publish_maps', 'refresh'):
+                assert row.evidence['generate_maps']['attempt'] == 1
+        assert sum(
+            command[1] == 'pipeline.load-alertas' for command in calls
+        ) == (2 if failure == 'sql' else 1)
     else:
         lock_path = runtime / '.analysis-publication.lock'
         with lock_path.open('a') as lock:

@@ -164,12 +164,60 @@ def test_automatic_finalization_atomically_records_both_publication_rows(
     publication_id = manager.claim_next()
     assert publication_id is not None
     sql_hashes = publication.artifact_hashes(root, tmp_path, week)
-    with sessions() as session:
+    with sessions.begin() as session:
         publication_row = session.get(
             AnalysisPublicationJobRow, publication_id
         )
         assert publication_row is not None
         source_hashes = publication_row.evidence['preflight_source_sha256']
+        publication_row.evidence = {
+            **publication_row.evidence,
+            'destinations': {'runtime_root': str(tmp_path / 'runtime')},
+        }
+    generated_maps = (
+        root
+        / 'publication'
+        / str(publication_id)
+        / 'attempt-1'
+        / 'incidence_maps'
+    )
+    for disease in ('dengue', 'chikungunya'):
+        path = generated_maps / 'country' / f'incidence_Nacional_{disease}.png'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f'national-{disease}'.encode())
+        published = (
+            tmp_path
+            / 'runtime'
+            / 'AlertaDengue'
+            / 'static'
+            / 'img'
+            / 'incidence_maps'
+            / 'country'
+            / path.name
+        )
+        published.parent.mkdir(parents=True, exist_ok=True)
+        published.write_bytes(path.read_bytes())
+    for coverage in Coverage:
+        if coverage is Coverage.BR:
+            continue
+        for disease in ('dengue', 'chikungunya'):
+            name = f'incidence_{coverage.value}_{disease}.png'
+            path = generated_maps / 'state' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f'{coverage.value}-{disease}'.encode())
+            published = (
+                tmp_path
+                / 'runtime'
+                / 'AlertaDengue'
+                / 'static'
+                / 'img'
+                / 'incidence_maps'
+                / 'state'
+                / name
+            )
+            published.parent.mkdir(parents=True, exist_ok=True)
+            published.write_bytes(path.read_bytes())
+    generated_hashes = publication.map_artifact_hashes(generated_maps)
     for stage in (
         AnalysisPublicationStage.VALIDATE,
         AnalysisPublicationStage.LOAD_SQL,
@@ -187,6 +235,10 @@ def test_automatic_finalization_atomically_records_both_publication_rows(
             evidence = sql_hashes
         if stage is AnalysisPublicationStage.REFRESH_RUNTIME:
             evidence = {'exit_code': 0, 'target': 'staging', 'week': 202645}
+        if stage is AnalysisPublicationStage.GENERATE_MAPS:
+            evidence = {'attempt': 1, 'count': 56, 'sha256': generated_hashes}
+        if stage is AnalysisPublicationStage.PUBLISH_MAPS:
+            evidence = {'count': 56, 'sha256': generated_hashes}
         assert manager.complete_stage(
             publication_id,
             expected_attempt=1,
@@ -355,8 +407,12 @@ def test_confirm_rejects_output_directory_changed_after_validation(
     )
     original_hash = publication.artifact_hashes
 
-    def hash_then_change_identity(output_dir, output_root, week):
-        hashes = original_hash(output_dir, output_root, week)
+    def hash_then_change_identity(
+        output_dir, output_root, week, *, map_directory=None
+    ):
+        hashes = original_hash(
+            output_dir, output_root, week, map_directory=map_directory
+        )
         with sessions.begin() as session:
             job = session.get(AnalysisJobRow, job_id)
             assert job is not None
